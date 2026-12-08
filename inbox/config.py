@@ -38,7 +38,7 @@ DB_PATH = DATA_DIR / "inbox.sqlite3"
 
 # Оценка
 CLAUDE_BIN = _get("CLAUDE_BIN", "claude")
-CLAUDE_MODEL = _get("CLAUDE_MODEL", "sonnet")
+CLAUDE_MODEL = _get("CLAUDE_MODEL", "claude-sonnet-5-5")
 CLAUDE_TIMEOUT = int(_get("CLAUDE_TIMEOUT", "180"))
 DEBOUNCE_SECONDS = float(_get("DEBOUNCE_SECONDS", "8"))
 DEBOUNCE_MAX_WAIT = float(_get("DEBOUNCE_MAX_WAIT", "40"))
