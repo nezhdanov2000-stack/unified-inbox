@@ -98,12 +98,22 @@ journalctl --user -u inbox-mail -f
 4. В `.env`: `GMAIL_MAIN_USER=адрес@gmail.com`, `GMAIL_MAIN_APP_PASSWORD=пароль` (пробелы можно оставить).
 5. Проверьте вход: `.venv/bin/python -m inbox.mail_collector --check`
 
+### Mail.ru
+1. https://id.mail.ru → Безопасность → «Пароли для внешних приложений» → создать (доступ: «Чтение и изменение» не нужен, достаточно IMAP).
+2. В `.env`: `MAILRU_USER=адрес@mail.ru`, `MAILRU_APP_PASSWORD=пароль`. Сервер `imap.mail.ru` подставится сам.
+
+Категорий, как в Gmail, у Mail.ru нет, поэтому промо там помечается как «рассылка» (по заголовкам).
+
 ### Добавить ещё ящик
-Допишите имя в `MAIL_ACCOUNTS` и задайте его переменные (пример в `.env.example`), затем:
+Задайте в `.env` пару `<ПРЕФИКС>_USER` и `<ПРЕФИКС>_APP_PASSWORD`: ящик найдётся сам, а имя в колонке «источник» будет префиксом строчными (`GMAIL_WORK` → `gmail-work`).
+Сервер определяется по домену (Gmail, Mail.ru, inbox/list/bk.ru, Яндекс). Для остальных доменов добавьте `<ПРЕФИКС>_HOST`.
+Чтобы слушать только часть ящиков, перечислите их явно: `MAIL_ACCOUNTS=gmail-main,mailru`.
 ```bash
 .venv/bin/python -m inbox.mail_collector --check
 systemctl --user restart inbox-mail
 ```
+
+Слушается только папка «Входящие» (INBOX). Письма, которые фильтры Gmail раскладывают по другим папкам (например, `INBOX/Newsletters`), не попадают в систему. Если нужно, задайте `<ПРЕФИКС>_FOLDER` или заведите второй ящик-запись с той же парой логин/пароль.
 
 ## Уведомления
 | Важность | Что происходит |

@@ -1,14 +1,19 @@
 """Список почтовых ящиков из .env.
 
-Добавить ящик = дописать имя в MAIL_ACCOUNTS и задать переменные с префиксом
-из имени (дефисы → подчёркивания, заглавными):
+Добавить ящик = задать пару переменных <ПРЕФИКС>_USER и <ПРЕФИКС>_APP_PASSWORD.
+Если MAIL_ACCOUNTS не задан, ящики находятся сами по таким парам; имя ящика
+(колонка «источник») = префикс строчными, «_» → «-»: GMAIL_MAIN → gmail-main,
+MAILRU → mailru. Сервер определяется по домену адреса (Gmail, Mail.ru, Яндекс),
+для остальных нужен <ПРЕФИКС>_HOST.
+
+Можно перечислить ящики явно (тогда берутся только они):
 
     MAIL_ACCOUNTS=gmail-main,gmail-work,yandex
     GMAIL_WORK_USER=...
     GMAIL_WORK_APP_PASSWORD=...
     YANDEX_USER=...
     YANDEX_APP_PASSWORD=...
-    YANDEX_HOST=imap.yandex.ru          # для не-Gmail обязателен
+    YANDEX_HOST=imap.yandex.ru          # нужен, только если домена нет в KNOWN_HOSTS
     # необязательно: <PREFIX>_PORT (993), <PREFIX>_FOLDER (INBOX)
 
 Имя ящика попадает в колонку «источник» как есть.
@@ -19,6 +24,14 @@ from dataclasses import dataclass
 from . import config  # noqa: F401  — загружает .env
 
 GMAIL_HOST = "imap.gmail.com"
+
+# Сервер IMAP по домену адреса
+KNOWN_HOSTS = {
+    "gmail.com": GMAIL_HOST, "googlemail.com": GMAIL_HOST,
+    "mail.ru": "imap.mail.ru", "inbox.ru": "imap.mail.ru", "list.ru": "imap.mail.ru",
+    "bk.ru": "imap.mail.ru", "internet.ru": "imap.mail.ru", "xmail.ru": "imap.mail.ru",
+    "yandex.ru": "imap.yandex.ru", "ya.ru": "imap.yandex.ru", "yandex.com": "imap.yandex.ru",
+}
 
 
 @dataclass(frozen=True)
@@ -44,7 +57,11 @@ def _env(key: str, default: str = "") -> str:
 
 def load_accounts() -> tuple[list[Account], list[str]]:
     """(ящики, ошибки конфигурации)."""
-    names = [n.strip() for n in _env("MAIL_ACCOUNTS", "gmail-main").split(",") if n.strip()]
+    explicit = _env("MAIL_ACCOUNTS")
+    if explicit:
+        names = [n.strip() for n in explicit.split(",") if n.strip()]
+    else:
+        names = discover()
     accounts, errors = [], []
     for name in names:
         p = name.upper().replace("-", "_").replace(".", "_")
@@ -52,7 +69,9 @@ def load_accounts() -> tuple[list[Account], list[str]]:
         # пароли приложений Google показываются с пробелами — убираем их
         password = (_env(f"{p}_APP_PASSWORD") or _env(f"{p}_PASSWORD")).replace(" ", "")
         host = _env(f"{p}_HOST")
-        if not host and (name.startswith("gmail") or user.endswith(("@gmail.com", "@googlemail.com"))):
+        if not host:
+            host = KNOWN_HOSTS.get(user.rpartition("@")[2].lower(), "")
+        if not host and name.startswith("gmail"):
             host = GMAIL_HOST
         missing = [k for k, v in ((f"{p}_USER", user), (f"{p}_APP_PASSWORD", password), (f"{p}_HOST", host)) if not v]
         if missing:
@@ -61,3 +80,19 @@ def load_accounts() -> tuple[list[Account], list[str]]:
         accounts.append(Account(name=name, user=user, password=password, host=host,
                                 port=int(_env(f"{p}_PORT", "993")), folder=_env(f"{p}_FOLDER", "INBOX")))
     return accounts, errors
+
+
+def discover() -> list[str]:
+    """Имена ящиков по парам <ПРЕФИКС>_USER + <ПРЕФИКС>_APP_PASSWORD (или _PASSWORD) в окружении."""
+    skip = {"TG", "BOT", "CLAUDE", "GOOGLE", "MAIL"}
+    names = []
+    for key in sorted(os.environ):
+        for suffix in ("_APP_PASSWORD", "_PASSWORD"):
+            if key.endswith(suffix):
+                prefix = key[: -len(suffix)]
+                if prefix and prefix not in skip and _env(f"{prefix}_USER") and _env(key):
+                    name = prefix.lower().replace("_", "-")
+                    if name not in names:
+                        names.append(name)
+                break
+    return names
