@@ -1,0 +1,62 @@
+"""Настройки из .env. Секреты читаются только отсюда и нигде не логируются."""
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+
+
+def _get(name: str, default: str | None = None) -> str | None:
+    v = os.getenv(name, default)
+    return v.strip() if isinstance(v, str) else v
+
+
+def _path(name: str, default: str) -> Path:
+    p = Path(_get(name, default))
+    return p if p.is_absolute() else ROOT / p
+
+
+# Telegram (личный аккаунт, Telethon)
+TG_API_ID = int(_get("TG_API_ID", "0") or 0)
+TG_API_HASH = _get("TG_API_HASH", "")
+TG_SESSION = _path("TG_SESSION", "secrets/telegram")  # Telethon допишет .session
+
+# Telegram-бот для уведомлений
+BOT_TOKEN = _get("BOT_TOKEN", "")
+OWNER_CHAT_ID = int(_get("OWNER_CHAT_ID", "0") or 0)
+
+# Google
+GOOGLE_SA_FILE = _path("GOOGLE_SA_FILE", "secrets/service_account.json")
+SPREADSHEET_ID = _get("SPREADSHEET_ID", "")
+
+# Данные
+DATA_DIR = _path("DATA_DIR", "data")
+MEDIA_DIR = DATA_DIR / "media"
+DB_PATH = DATA_DIR / "inbox.sqlite3"
+
+# Оценка
+CLAUDE_BIN = _get("CLAUDE_BIN", "claude")
+CLAUDE_MODEL = _get("CLAUDE_MODEL", "sonnet")
+CLAUDE_TIMEOUT = int(_get("CLAUDE_TIMEOUT", "180"))
+DEBOUNCE_SECONDS = float(_get("DEBOUNCE_SECONDS", "8"))
+DEBOUNCE_MAX_WAIT = float(_get("DEBOUNCE_MAX_WAIT", "40"))
+RETRY_INTERVAL = int(_get("RETRY_INTERVAL", "300"))
+
+# Медиа
+WHISPER_MODEL = _get("WHISPER_MODEL", "small")
+MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))
+
+# Уведомления
+URGENT_REPEAT_SECONDS = int(_get("URGENT_REPEAT_SECONDS", "180"))
+NORMAL_REMINDER_SECONDS = int(_get("NORMAL_REMINDER_SECONDS", "3600"))
+DIGEST_TIME = _get("DIGEST_TIME", "21:00")  # локальное время сервера
+
+# Кого не обрабатывать: служебный 777000 (коды входа) и любые боты
+IGNORE_CHAT_IDS = {777000} | {
+    int(x) for x in (_get("IGNORE_CHAT_IDS", "") or "").replace(" ", "").split(",") if x
+}
+
+for d in (DATA_DIR, MEDIA_DIR, TG_SESSION.parent):
+    d.mkdir(parents=True, exist_ok=True)

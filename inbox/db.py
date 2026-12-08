@@ -1,0 +1,96 @@
+"""Локальная SQLite: очередь сообщений, оценки, уведомления, состояние сборщика.
+
+Таблица в Google — зеркало для людей; источник правды для повторов здесь.
+Оба процесса (сборщик и бот) работают с одной БД в режиме WAL.
+"""
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,              -- tg:<chat_id>:<msg_id>
+    source TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    sender TEXT,
+    text TEXT,                        -- полный текст (в таблицу идёт обрезанный)
+    ts INTEGER NOT NULL,              -- unix time
+    media_kind TEXT,                  -- photo / voice / video / audio / document / sticker / ...
+    media_path TEXT,
+    media_text TEXT,                  -- расшифровка голосового/видео, название трека и т.п.
+    frames TEXT,                      -- JSON-список путей к кадрам видео
+    eval_status TEXT NOT NULL DEFAULT 'не оценено',  -- не оценено / оценено
+    eval_attempts INTEGER NOT NULL DEFAULT 0,
+    importance INTEGER,
+    summary TEXT,
+    reason TEXT,
+    lesson TEXT,
+    draft TEXT,
+    status TEXT NOT NULL DEFAULT 'новое',
+    sheet_synced INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msg_eval ON messages(eval_status);
+CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, msg_id);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_ids TEXT NOT NULL,        -- JSON-список id из messages
+    importance INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',  -- pending / active / digest / acked / done
+    sends INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER,                  -- когда слать следующий пуш
+    created_at INTEGER NOT NULL,
+    acked_at INTEGER,
+    bot_msg_ids TEXT NOT NULL DEFAULT '[]',  -- сообщения бота с кнопкой (чтобы убрать кнопку после «Прочитал»)
+    sheet_done INTEGER NOT NULL DEFAULT 0    -- статус «увидено» записан в таблицу
+);
+CREATE INDEX IF NOT EXISTS idx_notif_state ON notifications(state, next_at);
+"""
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(config.DB_PATH, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def tx(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def kv_get(conn, k, default=None):
+    r = conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+
+def kv_set(conn, k, v):
+    conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def loads(s, default=None):
+    try:
+        return json.loads(s) if s else default
+    except ValueError:
+        return default

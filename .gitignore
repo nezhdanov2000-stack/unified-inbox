@@ -1,0 +1,14 @@
+# секреты
+.env
+secrets/
+*.session
+*.session-journal
+service_account*.json
+
+# данные и медиа
+data/
+
+# python
+.venv/
+__pycache__/
+*.pyc

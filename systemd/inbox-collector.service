@@ -1,0 +1,17 @@
+[Unit]
+Description=Unified inbox: Telegram collector + Claude evaluator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/unified-inbox
+ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.collector
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+# если сессия Telegram не авторизована (код 2) — не долбить перезапусками
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target

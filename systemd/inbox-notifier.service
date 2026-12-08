@@ -1,0 +1,16 @@
+[Unit]
+Description=Unified inbox: Telegram notification bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/unified-inbox
+ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.notifier
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
