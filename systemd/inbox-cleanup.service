@@ -1,0 +1,8 @@
+[Unit]
+Description=Unified inbox: nightly cleanup of seen/answered rows and media
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/unified-inbox
+ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.cleanup
+Environment=PYTHONUNBUFFERED=1

@@ -44,6 +44,9 @@ DEBOUNCE_SECONDS = float(_get("DEBOUNCE_SECONDS", "8"))
 DEBOUNCE_MAX_WAIT = float(_get("DEBOUNCE_MAX_WAIT", "40"))
 RETRY_INTERVAL = int(_get("RETRY_INTERVAL", "300"))
 
+# Ночная чистка: строки «увидено»/«отвечено» старше N дней
+KEEP_DAYS = int(_get("KEEP_DAYS", "7"))
+
 # Медиа
 WHISPER_MODEL = _get("WHISPER_MODEL", "small")
 MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))

@@ -1,0 +1,10 @@
+[Unit]
+Description=Unified inbox: nightly cleanup at 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+# если компьютер был выключен в 3:00 — запустить при включении
+Persistent=true
+
+[Install]
+WantedBy=timers.target
