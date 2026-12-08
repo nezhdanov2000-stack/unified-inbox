@@ -1,0 +1,275 @@
+"""Сборщик почты: IMAP IDLE для каждого ящика из MAIL_ACCOUNTS (см. mail_accounts.py).
+
+- Папка открывается только для чтения (EXAMINE), письма читаются через BODY.PEEK:
+  ничего не помечается прочитанным, не перемещается и не удаляется.
+- Хранит UIDVALIDITY и последний обработанный UID; при первом запуске
+  старые письма пропускает.
+- Тип письма: «промо» (Gmail: Промоакции/Соцсети) — без вызова Claude, важность 1,
+  попадает в дневную сводку; «рассылка» (List-Unsubscribe/List-Id/Precedence) —
+  оценивается Claude с подсказкой; остальное — «письмо».
+- Дальше общий конвейер: строка во «Входящие» → debounce по отправителю →
+  claude -p → уведомление.
+
+Запуск: .venv/bin/python -m inbox.mail_collector [--check]
+"""
+import argparse
+import asyncio
+import logging
+import signal
+import socket
+import ssl
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientError, LoginError
+
+from . import config, db
+from .mail_accounts import Account, load_accounts
+from .mail_parse import IMG_EXT, ParsedMail, parse
+from .pipeline import Incoming, Pipeline
+
+log = logging.getLogger("mail")
+
+IDLE_RESTART = 9 * 60          # переоткрывать IDLE до таймаутов Gmail/NAT
+FULL_FETCH_MAX = 15 * 1024 * 1024
+PARTIAL_BYTES = 1024 * 1024    # у огромных писем берём только первый мегабайт
+PROMO_QUERY = "category:promotions OR category:social"
+
+
+def _promo_preset(pm: ParsedMail, category: str) -> dict:
+    return {"importance": 1, "summary": pm.subject[:300],
+            "reason": f"промо (Gmail: {category}), без оценки Claude"}
+
+
+class Mailbox(threading.Thread):
+    def __init__(self, acc: Account, pipe: Pipeline, loop: asyncio.AbstractEventLoop, stop: threading.Event):
+        super().__init__(name=f"mail-{acc.name}", daemon=True)
+        self.acc, self.pipe, self.loop, self.stop = acc, pipe, loop, stop
+        self.log = logging.getLogger(f"mail.{acc.name}")
+        self.conn = None  # своя SQLite-сессия: соединения нельзя делить между потоками
+
+    # ---------- состояние ----------
+    def _kv(self, k, default=None):
+        return db.kv_get(self.conn, f"mail:{self.acc.name}:{k}", default)
+
+    def _kv_set(self, k, v):
+        db.kv_set(self.conn, f"mail:{self.acc.name}:{k}", v)
+
+    # ---------- жизненный цикл ----------
+    def run(self):
+        self.conn = db.connect()
+        delay = 10
+        while not self.stop.is_set():
+            try:
+                self.session()
+                delay = 10
+            except LoginError as e:
+                # неверный пароль: долбить нельзя — Google временно блокирует вход
+                self.log.error("Не пускает в ящик (%s). Проверьте логин и пароль приложения. Повтор через 30 мин.",
+                               str(e)[:200])
+                self.stop.wait(1800)
+            except (IMAPClientError, OSError, socket.error, ssl.SSLError, TimeoutError) as e:
+                self.log.warning("Соединение прервано: %s: %s. Переподключение через %d с",
+                                 type(e).__name__, str(e)[:200], delay)
+                self.stop.wait(delay)
+                delay = min(delay * 2, 300)
+            except Exception:
+                self.log.exception("Неожиданная ошибка, переподключение через %d с", delay)
+                self.stop.wait(delay)
+                delay = min(delay * 2, 300)
+
+    def connect(self) -> IMAPClient:
+        c = IMAPClient(self.acc.host, port=self.acc.port, ssl=True, timeout=60)
+        c.login(self.acc.user, self.acc.password)
+        return c
+
+    def session(self):
+        with self.connect() as c:
+            info = c.select_folder(self.acc.folder, readonly=True)
+            uidvalidity = int(info[b"UIDVALIDITY"])
+            uidnext = int(info.get(b"UIDNEXT", 0)) or (max(c.search(["ALL"]) or [0]) + 1)
+            if str(uidvalidity) != self._kv("uidvalidity"):
+                if self._kv("uidvalidity"):
+                    self.log.warning("UIDVALIDITY сменился — начинаю отсчёт заново, старые письма не трогаю")
+                self._kv_set("uidvalidity", uidvalidity)
+                self._kv_set("last_uid", uidnext - 1)
+                self.log.info("Первый запуск: старые письма пропускаю, отсчёт с UID %d", uidnext - 1)
+            if not c.has_capability("IDLE"):
+                raise IMAPClientError("сервер не поддерживает IDLE")
+            self.log.info("Подключён к %s/%s, жду писем (IDLE)", self.acc.host, self.acc.folder)
+
+            while not self.stop.is_set():
+                self.fetch_new(c, uidvalidity)
+                c.idle()
+                started = time.monotonic()
+                try:
+                    while not self.stop.is_set() and time.monotonic() - started < IDLE_RESTART:
+                        resp = c.idle_check(timeout=30)
+                        if any(len(r) > 1 and r[1] == b"EXISTS" for r in resp):
+                            break
+                finally:
+                    c.idle_done()
+
+    # ---------- новые письма ----------
+    def fetch_new(self, c: IMAPClient, uidvalidity: int):
+        last = int(self._kv("last_uid", 0))
+        uids = sorted(u for u in c.search(["UID", f"{last + 1}:*"]) if u > last)
+        if not uids:
+            return
+        self.log.info("Новых писем: %d", len(uids))
+        for i in range(0, len(uids), 20):
+            chunk = uids[i:i + 20]
+            items = ["RFC822.SIZE", "INTERNALDATE"]
+            if self.acc.is_gmail:
+                items += ["X-GM-MSGID", "X-GM-THRID"]
+            meta = c.fetch(chunk, items)
+            promo = set()
+            if self.acc.is_gmail:
+                try:
+                    promo = set(c.search(["UID", f"{chunk[0]}:{chunk[-1]}", "X-GM-RAW", PROMO_QUERY]))
+                except IMAPClientError as e:
+                    self.log.warning("Не удалось узнать категории Gmail: %s", e)
+            for uid in chunk:
+                if uid not in meta:
+                    continue
+                self.handle(c, uid, uidvalidity, meta[uid], uid in promo)
+                self._kv_set("last_uid", uid)
+
+    def handle(self, c: IMAPClient, uid: int, uidvalidity: int, m: dict, is_promo: bool):
+        size = int(m.get(b"RFC822.SIZE", 0))
+        if size <= FULL_FETCH_MAX:
+            raw = c.fetch([uid], ["BODY.PEEK[]"])[uid].get(b"BODY[]") or b""
+        else:
+            resp = c.fetch([uid], [f"BODY.PEEK[]<0.{PARTIAL_BYTES}>"])[uid]
+            raw = next((v for k, v in resp.items() if k.startswith(b"BODY[]")), b"")
+        idate = m.get(b"INTERNALDATE")
+        if isinstance(idate, datetime):
+            ts = int((idate if idate.tzinfo else idate.replace(tzinfo=timezone.utc)).timestamp())
+        else:
+            ts = int(time.time())
+
+        try:
+            pm = parse(raw, collect_images=not is_promo)
+        except Exception as e:
+            self.log.exception("Не разобралось письмо UID %d", uid)
+            pm = ParsedMail(from_name="", from_addr="?", subject="(не удалось разобрать письмо)",
+                            body=f"[ошибка разбора: {type(e).__name__}]", message_id="",
+                            list_unsubscribe="", list_unsubscribe_post="", is_bulk=False, bulk_reason="")
+
+        kind = "промо" if is_promo else ("рассылка" if pm.is_bulk else "письмо")
+        images = self.save_images(uid, ts, pm)
+        notes = []
+        if pm.attachments:
+            notes.append("[вложения: " + "; ".join(pm.attachments[:10]) + "]")
+        if size > FULL_FETCH_MAX:
+            notes.append(f"[письмо {size // (1024 * 1024)} МБ, прочитано начало]")
+
+        text = f"Тема: {pm.subject}"
+        if pm.body:
+            text += f"\n\n{pm.body}"
+        inc = Incoming(
+            id=f"{self.acc.name}:{uidvalidity}:{uid}",
+            source=self.acc.name,
+            chat_key=f"{self.acc.name}:{pm.from_addr}",
+            msg_id=uid,
+            sender=pm.sender,
+            text=text,
+            ts=ts,
+            kind=kind,
+            media_kind="email" if (notes or images) else None,
+            media_text=" ".join(notes) or None,
+            media_path=images[0] if images else None,
+            frames=images,
+            meta={
+                "subject": pm.subject, "from": pm.from_addr, "message_id": pm.message_id,
+                "uid": uid, "uidvalidity": uidvalidity, "folder": self.acc.folder,
+                "gm_msgid": m.get(b"X-GM-MSGID"), "gm_thrid": m.get(b"X-GM-THRID"),
+                "list_unsubscribe": pm.list_unsubscribe, "list_unsubscribe_post": pm.list_unsubscribe_post,
+                "bulk_reason": pm.bulk_reason,
+            },
+            preset=_promo_preset(pm, "Промоакции/Соцсети") if is_promo and not config.MAIL_EVALUATE_PROMO else None,
+        )
+        fut = asyncio.run_coroutine_threadsafe(self.pipe.ingest(inc), self.loop)
+        fut.result(timeout=180)
+
+    def save_images(self, uid: int, ts: int, pm: ParsedMail) -> list[str]:
+        if not pm.images:
+            return []
+        folder = config.MEDIA_DIR / datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        folder.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i, (ctype, data) in enumerate(pm.images, 1):
+            p = folder / f"{self.acc.name}_{uid}_{i}{IMG_EXT[ctype]}"
+            p.write_bytes(data)
+            out.append(str(p.relative_to(config.ROOT)) if p.is_relative_to(config.ROOT) else str(p))
+        return out
+
+
+def check(accounts: list[Account]) -> int:
+    """Проверка входа: логин, папка, IDLE, сколько писем. Ничего не записывает."""
+    ok = True
+    for acc in accounts:
+        try:
+            with IMAPClient(acc.host, port=acc.port, ssl=True, timeout=30) as c:
+                c.login(acc.user, acc.password)
+                info = c.select_folder(acc.folder, readonly=True)
+                print(f"{acc.name}: вход ок, {acc.folder}: {info[b'EXISTS']} писем, "
+                      f"IDLE: {'да' if c.has_capability('IDLE') else 'НЕТ'}")
+        except LoginError as e:
+            ok = False
+            print(f"{acc.name}: НЕ ПУСКАЕТ — {str(e)[:200]}")
+        except Exception as e:
+            ok = False
+            print(f"{acc.name}: ошибка — {type(e).__name__}: {str(e)[:200]}")
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="только проверить вход в ящики")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("imapclient").setLevel(logging.WARNING)
+
+    accounts, errors = load_accounts()
+    for e in errors:
+        log.error("Ящик пропущен — %s", e)
+    if not accounts:
+        log.error("Нет ни одного настроенного ящика (MAIL_ACCOUNTS и переменные ящиков в .env)")
+        sys.exit(2)
+    if args.check:
+        sys.exit(check(accounts))
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    stop = threading.Event()
+    pipe = Pipeline({a.name for a in accounts})
+
+    async def run():
+        await pipe._sheets()
+        workers = [Mailbox(a, pipe, loop, stop) for a in accounts]
+        for w in workers:
+            w.start()
+        log.info("Почта: запущено ящиков %d (%s)", len(workers), ", ".join(a.name for a in accounts))
+        pipe.resume()
+        await pipe.retry_loop()
+
+    task = loop.create_task(run())
+
+    def shutdown():
+        stop.set()
+        task.cancel()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, shutdown)
+    try:
+        loop.run_until_complete(task)
+    except asyncio.CancelledError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

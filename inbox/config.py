@@ -47,6 +47,10 @@ RETRY_INTERVAL = int(_get("RETRY_INTERVAL", "300"))
 # Ночная чистка: строки «увидено»/«отвечено» старше N дней
 KEEP_DAYS = int(_get("KEEP_DAYS", "7"))
 
+# Почта: оценивать ли промо (Gmail «Промоакции/Соцсети») через Claude.
+# По умолчанию нет: важность 1, только в дневную сводку.
+MAIL_EVALUATE_PROMO = (_get("MAIL_EVALUATE_PROMO", "false") or "").lower() in ("1", "true", "yes", "да")
+
 # Медиа
 WHISPER_MODEL = _get("WHISPER_MODEL", "small")
 MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))

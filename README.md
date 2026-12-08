@@ -16,6 +16,8 @@ Telethon (личный аккаунт) ──► SQLite data/inbox.sqlite3 ─�
 - `inbox/notifier.py`: бот уведомлений (сервис `inbox-notifier`)
 - `inbox/setup_sheets.py`: создаёт или проверяет листы таблицы
 - `inbox/tg_login.py`: первый вход в Telegram (один раз, вручную)
+- `inbox/mail_collector.py`: сборщик почты, IMAP IDLE (сервис `inbox-mail`)
+- `inbox/pipeline.py`: общий конвейер для всех сборщиков (строка → оценка → уведомление)
 - `inbox/cleanup.py`: ночная чистка (таймер `inbox-cleanup.timer`, 3:00)
 
 Если Claude недоступен, строка остаётся «не оценено», и раз в 5 минут оценка повторяется.
@@ -70,6 +72,37 @@ loginctl enable-linger $USER   # чтобы сервисы работали бе
 ```bash
 journalctl --user -u inbox-collector -f
 journalctl --user -u inbox-notifier -f
+journalctl --user -u inbox-mail -f
+```
+
+## Почта
+Каждый ящик из `MAIL_ACCOUNTS` слушается через IMAP IDLE, для каждого ящика свой поток.
+Папка открывается только для чтения: письма не помечаются прочитанными, не перемещаются и не удаляются.
+При первом запуске старые письма пропускаются, дальше хранится последний UID.
+
+Колонка «тип»:
+| Тип | Как определяется | Оценка |
+|---|---|---|
+| промо | категория Gmail «Промоакции» или «Соцсети» | без Claude: важность 1, только сводка (`MAIL_EVALUATE_PROMO=true`, чтобы оценивать) |
+| рассылка | заголовки List-Unsubscribe / List-Id / Precedence: bulk | Claude с подсказкой: обычно 1–2, но счета, банки, дедлайны по содержанию |
+| письмо | всё остальное | Claude, как сообщения Telegram |
+
+Письма от одного отправителя, пришедшие подряд, оцениваются одним вызовом.
+Картинки из вложений (20 КБ – 4,5 МБ, до 4 шт.) сохраняются в `data/media/` и передаются Claude. У остальных вложений в таблицу пишется только название.
+Тема, Message-ID и List-Unsubscribe сохраняются в локальной БД для будущих корзины и отписки.
+
+### Подключить Gmail
+1. Включите двухэтапную проверку: https://myaccount.google.com/security
+2. Создайте пароль приложения: https://myaccount.google.com/apppasswords
+3. В Gmail: Настройки → Пересылка и POP/IMAP → IMAP включён (обычно включён по умолчанию).
+4. В `.env`: `GMAIL_MAIN_USER=адрес@gmail.com`, `GMAIL_MAIN_APP_PASSWORD=пароль` (пробелы можно оставить).
+5. Проверьте вход: `.venv/bin/python -m inbox.mail_collector --check`
+
+### Добавить ещё ящик
+Допишите имя в `MAIL_ACCOUNTS` и задайте его переменные (пример в `.env.example`), затем:
+```bash
+.venv/bin/python -m inbox.mail_collector --check
+systemctl --user restart inbox-mail
 ```
 
 ## Уведомления

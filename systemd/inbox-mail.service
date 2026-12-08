@@ -1,0 +1,17 @@
+[Unit]
+Description=Unified inbox: mail collector (IMAP IDLE) + Claude evaluator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/unified-inbox
+ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.mail_collector
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+# нет настроенных ящиков (код 2) — не перезапускать по кругу
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
