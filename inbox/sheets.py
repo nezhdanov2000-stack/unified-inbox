@@ -15,6 +15,7 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 INBOX = "Входящие"
 OUTBOX = "Исходящие"
 EXCHANGE = "Обмен"
+CONTACTS = "Контакты"
 
 # Первые 8 колонок — из CLAUDE.md, дальше служебные для оценки.
 SCHEMA: dict[str, list[str]] = {
@@ -27,7 +28,10 @@ SCHEMA: dict[str, list[str]] = {
     OUTBOX: [
         "id", "создано", "команда", "источник", "чат", "текст", "статус", "результат",
     ],
-    EXCHANGE: ["кто", "что", "когда", "статус"],
+    # мост с Daily Tracker (exchange.py); строки не трогает ночная чистка
+    EXCHANGE: ["id", "создано", "от", "тип", "Student ID", "кто", "суть", "дата урока",
+               "исходное сообщение", "статус", "результат", "обработано"],
+    CONTACTS: ["источник", "чат/адрес", "имя", "Student ID", "роль"],
 }
 
 # Ключи в коде -> заголовки колонок листа «Входящие»
@@ -108,7 +112,16 @@ class Sheets:
                 w = existing[name]
                 header = w.row_values(1)
                 missing = [c for c in cols if c not in header]
-                if not header:
+                if header and missing and len(w.get_all_values()) <= 1:
+                    # данных нет: старую шапку заменяем целиком, порядок колонок как в SCHEMA
+                    if w.col_count < len(cols):
+                        w.add_cols(len(cols) - w.col_count)
+                    w.batch_clear(["1:1"])
+                    w.update(range_name="A1", values=[cols])
+                    w.freeze(rows=1)
+                    w.format("1:1", {"textFormat": {"bold": True}})
+                    report.append(f"«{name}»: шапка заменена ({', '.join(header)} → {len(cols)} колонок)")
+                elif not header:
                     w.update(range_name="A1", values=[cols])
                     w.freeze(rows=1)
                     report.append(f"«{name}»: заголовки записаны")
@@ -198,6 +211,47 @@ class Sheets:
                        for h, v in values.items() if h in hdr]
             if updates:
                 ws.batch_update(updates, value_input_option="RAW")
+            return True
+
+
+    # ---------- «Обмен», «Контакты»: строки по заголовкам ----------
+    def rows(self, name: str) -> list[tuple[int, dict]]:
+        """(номер строки, {заголовок: значение}) для всех строк листа."""
+        with self._lock:
+            values = self.ws(name).get_all_values()
+        if not values:
+            return []
+        hdr = values[0]
+        self._headers[name] = hdr
+        return [(i, dict(zip(hdr, r + [""] * (len(hdr) - len(r)))))
+                for i, r in enumerate(values[1:], start=2) if any(x.strip() for x in r)]
+
+    def append(self, name: str, values: dict) -> None:
+        with self._lock:
+            hdr = self.headers(name)
+            self.ws(name).append_row([_cell(values.get(h)) for h in hdr], value_input_option="RAW",
+                                     table_range="A1")
+
+    def update_by_key(self, name: str, key: str, values: dict, key_col: int = 1) -> bool:
+        """Правит колонки строки, найденной по значению в колонке key_col (по умолчанию id)."""
+        with self._lock:
+            hdr = self.headers(name)
+            cell = self.ws(name).find(key, in_column=key_col, case_sensitive=True)
+            if not cell:
+                return False
+            updates = [{"range": f"{_col_letter(hdr.index(h) + 1)}{cell.row}", "values": [[_cell(v)]]}
+                       for h, v in values.items() if h in hdr]
+            if updates:
+                self.ws(name).batch_update(updates, value_input_option="RAW")
+            return True
+
+    def delete_by_key(self, name: str, key: str, key_col: int = 1) -> bool:
+        with self._lock:
+            ws = self.ws(name)
+            cell = ws.find(key, in_column=key_col, case_sensitive=True)
+            if not cell:
+                return False
+            ws.delete_rows(cell.row)
             return True
 
 

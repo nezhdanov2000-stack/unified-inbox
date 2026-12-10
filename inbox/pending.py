@@ -284,5 +284,10 @@ def execute(conn, pid: int) -> tuple[bool, str]:
     actions.record({"create": "calendar_create", "move": "calendar_move", "delete": "calendar_delete"}[pl["op"]],
                    pending_id=pid, event_id=ev_id, title=pl["title"], slot=pl.get("start"),
                    end=pl.get("end"), was=pl.get("from"), lesson=pl["lesson"])
+    try:  # урок → строка в «Обмен» для Daily Tracker (в лист её запишет notifier)
+        from . import exchange
+        exchange.lesson_event(conn, pl["op"], p, pl)
+    except Exception as ex:
+        log.error("Строка «Обмена» не создалась: %s", ex)
     log.info("%s", line)
     return True, line

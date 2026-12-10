@@ -117,6 +117,39 @@ CREATE TABLE IF NOT EXISTS pending_meetings (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pending_chat ON pending_meetings(chat_key, status);
+
+-- Лист «Обмен» с Daily Tracker (exchange.py): строки в обе стороны и их судьба.
+CREATE TABLE IF NOT EXISTS exchange (
+    id TEXT PRIMARY KEY,              -- U-YYYYMMDD-NN (наши) или id строки от DT
+    created_at INTEGER NOT NULL,
+    origin TEXT NOT NULL,             -- UI / DT
+    type TEXT NOT NULL,               -- lesson_added / lesson_moved / lesson_cancelled / payment_claimed / payment_reminder
+    student_id TEXT,
+    who TEXT,
+    summary TEXT,
+    lesson_date TEXT,
+    source_msg TEXT,                  -- id строки «Входящих»
+    status TEXT NOT NULL,             -- new / taken / done / rejected
+    result TEXT,
+    processed_at INTEGER,
+    synced INTEGER NOT NULL DEFAULT 0,    -- 0: изменение ещё не записано в лист
+    draft TEXT,                       -- payment_reminder: текст напоминания
+    chat_key TEXT,                    -- payment_reminder: куда отправлять
+    outbox_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_exchange_status ON exchange(origin, status);
+
+-- Лист «Контакты»: чей это чат (ученик, родитель, другое). Один вопрос на чат.
+CREATE TABLE IF NOT EXISTS contacts (
+    chat_key TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    address TEXT,
+    name TEXT,
+    student_id TEXT,
+    role TEXT NOT NULL,               -- ученик / родитель / другое
+    created_at INTEGER NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0
+);
 """
 
 

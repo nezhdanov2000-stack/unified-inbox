@@ -62,11 +62,20 @@ RESULT_SCHEMA = {
                          "action", "original"],
         },
         "pending_choice": {"type": ["integer", "null"]},
+        "payment_claim": {
+            "type": "object",
+            "properties": {
+                "detected": {"type": "boolean"},
+                "amount": {"type": ["number", "null"]},
+                "currency": {"type": ["string", "null"]},
+            },
+            "required": ["detected", "amount", "currency"],
+        },
         "draft": {"type": ["string", "null"]},
         "topic": {"type": "string"},
         "category": {"type": "string", "enum": ["учёба", "работа", "ученики", "личное", "прочее"]},
     },
-    "required": ["importance", "summary", "reason", "meeting", "draft", "topic", "category", "pending_choice"],
+    "required": ["importance", "summary", "reason", "meeting", "draft", "topic", "category", "pending_choice", "payment_claim"],
 }
 
 SYSTEM_PROMPT = """Ты сортируешь личные входящие сообщения и письма Глеба (он репетитор/преподаватель, ведёт учеников).
@@ -96,6 +105,7 @@ SYSTEM_PROMPT = """Ты сортируешь личные входящие со�
   student — имя ученика, если это занятие, иначе null;
   action — new (новая встреча), reschedule (перенос уже назначенного занятия/встречи на другое время), cancel (отмена занятия без нового времени: тогда detected true, proposed []);
   original — для reschedule и cancel: исходные дата и время занятия {date: "YYYY-MM-DD", start: "HH:MM" или null} (в поясе собеседника, даты от времени сообщения); иначе null.
+- payment_claim: detected true, только если собеседник сообщает, что уже оплатил (перевёл, отправил деньги) — обычно ученик или родитель за уроки; amount — сумма числом, если названа, иначе null; currency — код валюты (THB, RUB, USD…), если понятен, иначе null. Просьба об оплате, счёт, банковское уведомление — detected false.
 - pending_choice: только если ниже дан блок «Ожидающая встреча» — номер варианта, который собеседник ясно подтвердил; иначе null.
 - topic: тема в 4–6 словах для строки списка, по-русски, без имени отправителя (например «перенос занятия на пятницу», «счёт за интернет до 15-го»).
 - category: одно из
@@ -280,7 +290,17 @@ def _parse(obj_or_text) -> dict:
         "topic": str(data.get("topic") or "")[:80] or None,
         "category": data.get("category") if data.get("category") in CATEGORIES else "прочее",
         "pending_choice": data.get("pending_choice") if isinstance(data.get("pending_choice"), int) else None,
+        "payment_claim": _payment(data.get("payment_claim")),
     }
+
+
+def _payment(p) -> dict | None:
+    if not isinstance(p, dict) or not p.get("detected"):
+        return None
+    amount = p.get("amount")
+    cur = p.get("currency")
+    return {"detected": True, "amount": amount if isinstance(amount, (int, float)) and amount > 0 else None,
+            "currency": str(cur).strip().upper()[:8] if cur else None}
 
 
 async def run_claude(system_prompt: str, schema: dict, content: list[dict]) -> dict | str:

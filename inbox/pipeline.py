@@ -19,7 +19,7 @@ from typing import Awaitable, Callable
 
 from . import config, db
 from . import meeting as mtg
-from . import pending
+from . import exchange, pending
 from .evaluator import evaluate
 from .sheets import TEXT_LIMIT, Sheets, with_retry
 
@@ -272,6 +272,11 @@ class Pipeline:
                          res["draft"], res.get("topic"), res.get("category"), meeting_json, mid),
                     )
                 self.add_notification(rows, res)
+            if res.get("payment_claim"):  # «я оплатил» → строка payment_claimed в «Обмен»
+                try:
+                    exchange.payment_claimed(self.conn, rows[-1], res["payment_claim"], res.get("summary") or "")
+                except Exception as e:
+                    log.error("Строка payment_claimed не создалась: %s", e)
             log.info("Оценено %s: важность %s — %s", ids, res["importance"], res["summary"])
             await self.sync_rows(ids, only={"importance", "reason", "summary", "lesson", "draft", "eval",
                                             "meeting", "meeting_options", "meeting_analysis"})

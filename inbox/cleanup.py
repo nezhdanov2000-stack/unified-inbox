@@ -7,6 +7,9 @@
 
 Статус берётся из таблицы: Глеб может сам поставить там «отвечено».
 
+Другие листы («Исходящие», «Обмен», «Контакты») и таблицы exchange / contacts /
+pending_meetings в базе чистка не трогает: работает только с листом «Входящие».
+
 Запуск: .venv/bin/python -m inbox.cleanup [--dry-run] [--days N]
 """
 import argparse
@@ -70,6 +73,8 @@ def run(days: int, dry_run: bool) -> int:
     conn = db.connect()
     sheets = Sheets()
     ws = sheets.ws(INBOX)
+    if ws.title != INBOX:  # защита: «Обмен» и «Контакты» чистка не трогает никогда
+        raise RuntimeError(f"чистка ждёт лист «{INBOX}», а открыт «{ws.title}»")
 
     values = with_retry(ws.get_all_values)
     if not values:

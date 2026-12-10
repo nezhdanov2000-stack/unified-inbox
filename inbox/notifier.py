@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from . import config, db, outbox, pending
+from . import config, db, exchange, outbox, pending
 from .bank import KIND as BANK
 from .bot_replies import Replies
 from .panel import Panel, group_of, short_name
@@ -32,6 +32,8 @@ from .sheets import Sheets, with_retry
 log = logging.getLogger("notifier")
 
 SEEN = "увидено"
+EXCHANGE_FLUSH_SECONDS = 60       # наши строки «Обмена» и «Контакты» → лист
+EXCHANGE_READ_SECONDS = 15 * 60   # строки от Daily Tracker (payment_reminder) ← лист
 CLEANUP_KEY = "panel_cleanup_v1"
 
 
@@ -50,6 +52,7 @@ class Bot:
         self._warned_no_owner = False
         self.replies = Replies(self)
         self.panel = Panel(self)
+        self._exchange_new = False
 
     async def ensure_sheets(self) -> bool:
         if self.sheets is None:
@@ -208,6 +211,12 @@ class Bot:
             changed = self.sync_answered()
             if pending.expire(self.conn):  # предложенные 7 дней без ответа → dropped
                 changed = True
+            for line in exchange.follow_outbox(self.conn):  # напоминание об оплате ушло → done
+                p.flash(line)
+                changed = True
+            if self._exchange_new:
+                self._exchange_new = False
+                changed = True
             for line, retry in await self.replies.sync():
                 p.flash(line)
                 if retry:
@@ -296,6 +305,48 @@ class Bot:
                 log.warning("getUpdates: %s", e)
                 await asyncio.sleep(5)
 
+    # ---------- лист «Обмен» (Daily Tracker) ----------
+    @staticmethod
+    def _in_thread(fn, *args):
+        """Своё соединение SQLite в потоке: соединение бота нельзя отдавать в другой поток."""
+        conn = db.connect()
+        try:
+            return fn(conn, *args)
+        finally:
+            conn.close()
+
+    async def exchange_once(self, read_dt: bool) -> None:
+        if not await self.ensure_sheets():
+            return
+        if read_dt:
+            rows = await asyncio.to_thread(with_retry, exchange.dt_rows, self.sheets)
+            taken = exchange.take_dt(self.conn, rows)
+            if taken:
+                log.info("Обмен: от DT взято %d: %s", len(taken), ", ".join(taken))
+        # в лист: «taken» сразу, чтобы DT не ждал черновика
+        n = await asyncio.to_thread(self._in_thread, lambda c: with_retry(exchange.flush, c, self.sheets))
+        if n:
+            log.info("Обмен: записано в лист строк: %d", n)
+        for ex in [r for r in exchange.reminders(self.conn) if r["draft"] is None]:
+            try:
+                await exchange.make_draft(self.conn, ex)
+                self._exchange_new = True
+                log.info("Обмен: черновик напоминания %s готов", ex["id"])
+            except Exception as e:
+                log.error("Черновик напоминания %s не получился: %s", ex["id"], e)
+
+    async def exchange_loop(self) -> None:
+        last_read = 0.0
+        while True:
+            try:
+                read_dt = db.now() - last_read >= EXCHANGE_READ_SECONDS
+                await self.exchange_once(read_dt)
+                if read_dt:
+                    last_read = db.now()
+            except Exception as e:
+                log.error("Обмен: %s: %s", type(e).__name__, str(e)[:300])
+            await asyncio.sleep(EXCHANGE_FLUSH_SECONDS)
+
     async def schedule_loop(self) -> None:
         while True:
             try:
@@ -355,7 +406,7 @@ class Bot:
         if self.owner and self.panel.st.get("msg_id"):
             async with self.panel.lock:  # новая версия бота — сразу перерисовать панель
                 await self.panel.show()
-        await asyncio.gather(self.poll_loop(), self.schedule_loop())
+        await asyncio.gather(self.poll_loop(), self.schedule_loop(), self.exchange_loop())
 
 
 def main():
