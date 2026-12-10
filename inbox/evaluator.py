@@ -106,6 +106,10 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
         lines.append(f"Источник: Telegram, личный чат. Отправитель: {sender}")
     elif source == "whatsapp":
         lines.append(f"Источник: WhatsApp, личный чат. Отправитель: {sender}")
+    elif source == "line":
+        where = "групповой чат" if first.get("kind") == "группа" else "личный чат"
+        lines.append(f"Источник: LINE, {where}. Чат: {sender}. Текст — превью последнего сообщения из списка "
+                     "чатов (может быть обрезано; фото и стикеры видны только как подпись вроде «Photo»).")
     else:
         lines.append(f"Источник: электронная почта, ящик «{source}». Отправитель: {sender}")
         kind = first.get("kind")

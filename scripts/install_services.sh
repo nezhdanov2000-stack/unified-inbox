@@ -9,6 +9,7 @@ cp "$PWD/systemd/inbox-notifier.service" "$UNITS/"
 cp "$PWD/systemd/inbox-mail.service" "$UNITS/"
 cp "$PWD/systemd/inbox-whatsapp.service" "$UNITS/"
 cp "$PWD/systemd/inbox-wa-update.service" "$PWD/systemd/inbox-wa-update.timer" "$UNITS/"
+cp "$PWD/systemd/inbox-line.service" "$UNITS/"
 cp "$PWD/systemd/inbox-cleanup.service" "$PWD/systemd/inbox-cleanup.timer" "$UNITS/"
 
 # WhatsApp: зависимости моста и PATH с node для systemd (node из nvm он сам не видит)
@@ -37,7 +38,17 @@ else
   echo "inbox-whatsapp: вход не выполнен. Сначала: node wa/bridge.mjs --login, затем systemctl --user start inbox-whatsapp"
 fi
 
-systemctl --user --no-pager status inbox-collector.service inbox-notifier.service inbox-mail.service inbox-whatsapp.service | grep -E '●|Active:' || true
+# LINE: окно Chrome на рабочем столе; не запускаем, пока не выполнен --setup.
+# Как и WhatsApp, без нужды не перезапускаем.
+systemctl --user enable inbox-line.service
+if compgen -G "secrets/line-profile/*/Extensions/ophjlpahpchlmihnnnihgmmeilfjmjjc" > /dev/null; then
+  systemctl --user start inbox-line.service
+  echo "inbox-line: запущен (после обновления кода: systemctl --user restart inbox-line)"
+else
+  echo "inbox-line: расширение не установлено. Сначала: .venv/bin/python -m inbox.line_collector --setup"
+fi
+
+systemctl --user --no-pager status inbox-collector.service inbox-notifier.service inbox-mail.service inbox-whatsapp.service inbox-line.service | grep -E '●|Active:' || true
 systemctl --user --no-pager list-timers inbox-cleanup.timer inbox-wa-update.timer || true
 if [ "$(loginctl show-user "$USER" -p Linger --value)" != "yes" ]; then
   echo

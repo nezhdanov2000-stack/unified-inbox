@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from . import config, db
-from .wa_collector import alert
+from .alerts import alert
 
 log = logging.getLogger("wa_update")
 WA_DIR = config.ROOT / "wa"

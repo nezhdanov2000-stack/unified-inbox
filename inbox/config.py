@@ -62,6 +62,14 @@ WA_SESSION_DIR = _path("WA_SESSION_DIR", "secrets/whatsapp")
 NODE_BIN = _get("NODE_BIN", "node")
 WA_MAX_RECONNECTS = int(_get("WA_MAX_RECONNECTS", "6"))
 
+# LINE (расширение Chrome + Playwright, окно видимое, постоянный профиль)
+LINE_PROFILE_DIR = _path("LINE_PROFILE_DIR", "secrets/line-profile")
+LINE_EXTENSION_ID = _get("LINE_EXTENSION_ID", "ophjlpahpchlmihnnnihgmmeilfjmjjc")
+LINE_PAGE = _get("LINE_PAGE", "index.html")
+# группы, которые читать (по названию, через запятую); остальные группы игнорируются
+LINE_GROUPS = [x.strip() for x in (_get("LINE_GROUPS", "") or "").split(",") if x.strip()]
+LINE_SCAN_SECONDS = int(_get("LINE_SCAN_SECONDS", "60"))  # страховочный опрос помимо MutationObserver
+
 # Медиа
 WHISPER_MODEL = _get("WHISPER_MODEL", "small")
 MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))
