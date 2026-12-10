@@ -1,4 +1,4 @@
-"""Работа с Google Таблицей через сервисный аккаунт (gspread)."""
+"""Google Sheet access through the service account (gspread)."""
 import logging
 import threading
 import time
@@ -12,50 +12,50 @@ log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
-INBOX = "Входящие"
-OUTBOX = "Исходящие"
-EXCHANGE = "Обмен"
-CONTACTS = "Контакты"
+INBOX = "Inbox"
+OUTBOX = "Outbox"
+EXCHANGE = "Exchange"
+CONTACTS = "Contacts"
 
-# Первые 8 колонок — из CLAUDE.md, дальше служебные для оценки.
+# The first 8 columns come from CLAUDE.md, the rest are service columns for the evaluation.
 SCHEMA: dict[str, list[str]] = {
     INBOX: [
-        "id", "источник", "чат/отправитель", "текст (кратко)", "время",
-        "важность", "статус", "причина оценки",
-        "описание", "медиа", "просьба о занятии", "черновик", "оценка", "тип",
-        "встреча", "варианты", "анализ встречи",
+        "id", "source", "chat/sender", "text (short)", "time",
+        "importance", "status", "reason",
+        "summary", "media", "lesson request", "draft", "evaluation", "kind",
+        "meeting", "options", "meeting analysis",
     ],
     OUTBOX: [
-        "id", "создано", "команда", "источник", "чат", "текст", "статус", "результат",
+        "id", "created", "command", "source", "chat", "text", "status", "result",
     ],
-    # мост с Daily Tracker (exchange.py); строки не трогает ночная чистка
-    EXCHANGE: ["id", "создано", "от", "тип", "Student ID", "кто", "суть", "дата урока",
-               "исходное сообщение", "статус", "результат", "обработано"],
-    CONTACTS: ["источник", "чат/адрес", "имя", "Student ID", "роль"],
+    # bridge with Daily Tracker (exchange.py); the nightly cleanup does not touch its rows
+    EXCHANGE: ["id", "created", "from", "type", "Student ID", "who", "summary", "lesson date",
+               "source message", "status", "result", "processed"],
+    CONTACTS: ["source", "chat/address", "name", "Student ID", "role"],
 }
 
-# Ключи в коде -> заголовки колонок листа «Входящие»
+# Keys in code -> column headers of the "Inbox" sheet
 INBOX_FIELDS = {
     "id": "id",
-    "source": "источник",
-    "sender": "чат/отправитель",
-    "text": "текст (кратко)",
-    "time": "время",
-    "importance": "важность",
-    "status": "статус",
-    "reason": "причина оценки",
-    "summary": "описание",
-    "media": "медиа",
-    "lesson": "просьба о занятии",
-    "draft": "черновик",
-    "eval": "оценка",
-    "kind": "тип",
-    "meeting": "встреча",              # нет / свободно / конфликт / неясно
-    "meeting_options": "варианты",     # JSON: [{start, end, reply_text}], время по Бангкоку
-    "meeting_analysis": "анализ встречи",
+    "source": "source",
+    "sender": "chat/sender",
+    "text": "text (short)",
+    "time": "time",
+    "importance": "importance",
+    "status": "status",
+    "reason": "reason",
+    "summary": "summary",
+    "media": "media",
+    "lesson": "lesson request",
+    "draft": "draft",
+    "eval": "evaluation",
+    "kind": "kind",
+    "meeting": "meeting",              # none / free / conflict / unclear
+    "meeting_options": "options",      # JSON: [{start, end, reply_text}], Bangkok time
+    "meeting_analysis": "meeting analysis",
 }
 
-TEXT_LIMIT = 500  # «текст (кратко)»; полный текст лежит в локальной БД
+TEXT_LIMIT = 500  # "text (short)"; the full text is in the local DB
 
 
 def _col_letter(n: int) -> str:
@@ -67,13 +67,13 @@ def _col_letter(n: int) -> str:
 
 
 class Sheets:
-    """Потокобезопасная обёртка. Все вызовы синхронные — из asyncio через to_thread."""
+    """Thread-safe wrapper. All calls are synchronous; call them from asyncio via to_thread."""
 
     def __init__(self):
         if not config.SPREADSHEET_ID:
-            raise RuntimeError("SPREADSHEET_ID не задан в .env")
+            raise RuntimeError("SPREADSHEET_ID is not set in .env")
         if not config.GOOGLE_SA_FILE.exists():
-            raise RuntimeError(f"Нет файла ключа сервисного аккаунта: {config.GOOGLE_SA_FILE}")
+            raise RuntimeError(f"Service account key file not found: {config.GOOGLE_SA_FILE}")
         creds = Credentials.from_service_account_file(str(config.GOOGLE_SA_FILE), scopes=SCOPES)
         self.gc = gspread.authorize(creds)
         self.sh = self.gc.open_by_key(config.SPREADSHEET_ID)
@@ -95,9 +95,9 @@ class Sheets:
             self._headers[name] = self.ws(name).row_values(1)
         return self._headers[name]
 
-    # ---------- настройка листов ----------
+    # ---------- sheet setup ----------
     def ensure_schema(self) -> list[str]:
-        """Создаёт недостающие листы и колонки. Существующие данные не трогает."""
+        """Creates missing sheets and columns. Leaves existing data alone."""
         report = []
         with self._lock:
             existing = {w.title: w for w in self.sh.worksheets()}
@@ -107,46 +107,46 @@ class Sheets:
                     w.update(range_name="A1", values=[cols])
                     w.freeze(rows=1)
                     w.format("1:1", {"textFormat": {"bold": True}})
-                    report.append(f"«{name}»: лист создан, {len(cols)} колонок")
+                    report.append(f"\"{name}\": sheet created, {len(cols)} columns")
                     continue
                 w = existing[name]
                 header = w.row_values(1)
                 missing = [c for c in cols if c not in header]
                 if header and missing and len(w.get_all_values()) <= 1:
-                    # данных нет: старую шапку заменяем целиком, порядок колонок как в SCHEMA
+                    # no data: replace the old header entirely, column order as in SCHEMA
                     if w.col_count < len(cols):
                         w.add_cols(len(cols) - w.col_count)
                     w.batch_clear(["1:1"])
                     w.update(range_name="A1", values=[cols])
                     w.freeze(rows=1)
                     w.format("1:1", {"textFormat": {"bold": True}})
-                    report.append(f"«{name}»: шапка заменена ({', '.join(header)} → {len(cols)} колонок)")
+                    report.append(f"\"{name}\": header replaced ({', '.join(header)} → {len(cols)} columns)")
                 elif not header:
                     w.update(range_name="A1", values=[cols])
                     w.freeze(rows=1)
-                    report.append(f"«{name}»: заголовки записаны")
+                    report.append(f"\"{name}\": headers written")
                 elif missing:
                     start = len(header) + 1
                     if w.col_count < len(header) + len(missing):
                         w.add_cols(len(header) + len(missing) - w.col_count)
                     w.update(range_name=f"{_col_letter(start)}1", values=[missing])
-                    report.append(f"«{name}»: добавлены колонки {', '.join(missing)}")
+                    report.append(f"\"{name}\": added columns {', '.join(missing)}")
                 else:
-                    report.append(f"«{name}»: в порядке")
+                    report.append(f"\"{name}\": OK")
             self._headers.clear()
             self._ws.clear()
         return report
 
-    # ---------- «Входящие» ----------
+    # ---------- "Inbox" ----------
     def _find_row(self, msg_id: str) -> int | None:
         cell = self.ws(INBOX).find(msg_id, in_column=1, case_sensitive=True)
         return cell.row if cell else None
 
     def upsert_inbox(self, fields: dict) -> None:
-        """Добавляет строку или обновляет только переданные поля существующей.
+        """Appends a row or updates only the given fields of an existing one.
 
-        Поле «статус» при обновлении не перезаписывается, если его не передали явно:
-        его меняет бот (увидено) и сам Глеб.
+        The "status" field is not overwritten on update unless it is passed explicitly:
+        the bot (seen) and Gleb himself change it.
         """
         with self._lock:
             hdr = self.headers(INBOX)
@@ -176,7 +176,7 @@ class Sheets:
                 self.ws(INBOX).batch_update(updates, value_input_option="RAW")
 
     def inbox_value(self, msg_id: str, field: str) -> str:
-        """Значение одной колонки строки «Входящих» (например, черновик, который Глеб поправил в таблице)."""
+        """Value of one column of an "Inbox" row (for example, a draft Gleb edited in the sheet)."""
         with self._lock:
             hdr = self.headers(INBOX)
             row = self._find_row(msg_id)
@@ -184,9 +184,9 @@ class Sheets:
                 return ""
             return self.ws(INBOX).cell(row, hdr.index(INBOX_FIELDS[field]) + 1).value or ""
 
-    # ---------- «Исходящие» ----------
+    # ---------- "Outbox" ----------
     def outbox_rows(self) -> list[tuple[int, dict]]:
-        """(номер строки, {заголовок: значение}) для всех строк листа «Исходящие»."""
+        """(row number, {header: value}) for all rows of the "Outbox" sheet."""
         with self._lock:
             values = self.ws(OUTBOX).get_all_values()
         if not values:
@@ -197,7 +197,7 @@ class Sheets:
                 for i, r in enumerate(values[1:], start=2)]
 
     def update_outbox(self, row: int, values: dict, expect_id: str | None = None) -> bool:
-        """Записывает колонки строки «Исходящих». Если expect_id задан и строка сдвинулась — ищет по id."""
+        """Writes columns of an "Outbox" row. If expect_id is set and the row moved, finds it by id."""
         with self._lock:
             hdr = self.headers(OUTBOX)
             ws = self.ws(OUTBOX)
@@ -214,9 +214,9 @@ class Sheets:
             return True
 
 
-    # ---------- «Обмен», «Контакты»: строки по заголовкам ----------
+    # ---------- "Exchange", "Contacts": rows by headers ----------
     def rows(self, name: str) -> list[tuple[int, dict]]:
-        """(номер строки, {заголовок: значение}) для всех строк листа."""
+        """(row number, {header: value}) for all rows of the sheet."""
         with self._lock:
             values = self.ws(name).get_all_values()
         if not values:
@@ -233,7 +233,7 @@ class Sheets:
                                      table_range="A1")
 
     def update_by_key(self, name: str, key: str, values: dict, key_col: int = 1) -> bool:
-        """Правит колонки строки, найденной по значению в колонке key_col (по умолчанию id)."""
+        """Updates columns of the row found by value in column key_col (id by default)."""
         with self._lock:
             hdr = self.headers(name)
             cell = self.ws(name).find(key, in_column=key_col, case_sensitive=True)
@@ -261,7 +261,7 @@ def _cell(v) -> str | int:
     if isinstance(v, int):
         return v
     s = str(v)
-    # не даём тексту из сообщений стать формулой
+    # don't let message text become a formula
     if s[:1] in ("=", "+", "-", "@"):
         s = "'" + s
     return s[:45000]
@@ -272,9 +272,9 @@ def with_retry(fn, *args, attempts=4, **kwargs):
     for i in range(attempts):
         try:
             return fn(*args, **kwargs)
-        except Exception as e:  # сеть, квоты 429/5xx
+        except Exception as e:  # network, 429/5xx quotas
             if i == attempts - 1:
                 raise
-            log.warning("Google Sheets: %s, повтор через %ss", type(e).__name__, delay)
+            log.warning("Google Sheets: %s, retrying in %ss", type(e).__name__, delay)
             time.sleep(delay)
             delay *= 2

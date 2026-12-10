@@ -1,31 +1,31 @@
-"""Список почтовых ящиков из .env.
+"""List of mailboxes from .env.
 
-Добавить ящик = задать пару переменных <ПРЕФИКС>_USER и <ПРЕФИКС>_APP_PASSWORD.
-Если MAIL_ACCOUNTS не задан, ящики находятся сами по таким парам; имя ящика
-(колонка «источник») = префикс строчными, «_» → «-»: GMAIL_MAIN → gmail-main,
-MAILRU → mailru. Сервер определяется по домену адреса (Gmail, Mail.ru, Яндекс),
-для остальных нужен <ПРЕФИКС>_HOST.
+To add a mailbox, set a pair of variables <PREFIX>_USER and <PREFIX>_APP_PASSWORD.
+If MAIL_ACCOUNTS is not set, mailboxes are found from such pairs; the mailbox name
+(the "source" column) is the prefix in lowercase with "_" → "-": GMAIL_MAIN → gmail-main,
+MAILRU → mailru. The server is picked by the address domain (Gmail, Mail.ru, Yandex);
+others need <PREFIX>_HOST.
 
-Можно перечислить ящики явно (тогда берутся только они):
+You can list mailboxes explicitly (then only they are used):
 
     MAIL_ACCOUNTS=gmail-main,gmail-work,yandex
     GMAIL_WORK_USER=...
     GMAIL_WORK_APP_PASSWORD=...
     YANDEX_USER=...
     YANDEX_APP_PASSWORD=...
-    YANDEX_HOST=imap.yandex.ru          # нужен, только если домена нет в KNOWN_HOSTS
-    # необязательно: <PREFIX>_PORT (993), <PREFIX>_FOLDER (INBOX)
+    YANDEX_HOST=imap.yandex.ru          # needed only if the domain is not in KNOWN_HOSTS
+    # optional: <PREFIX>_PORT (993), <PREFIX>_FOLDER (INBOX)
 
-Имя ящика попадает в колонку «источник» как есть.
+The mailbox name goes into the "source" column as is.
 """
 import os
 from dataclasses import dataclass
 
-from . import config  # noqa: F401  — загружает .env
+from . import config  # noqa: F401  — loads .env
 
 GMAIL_HOST = "imap.gmail.com"
 
-# Сервер IMAP по домену адреса
+# IMAP server by address domain
 KNOWN_HOSTS = {
     "gmail.com": GMAIL_HOST, "googlemail.com": GMAIL_HOST,
     "mail.ru": "imap.mail.ru", "inbox.ru": "imap.mail.ru", "list.ru": "imap.mail.ru",
@@ -34,7 +34,7 @@ KNOWN_HOSTS = {
     "icloud.com": "imap.mail.me.com", "me.com": "imap.mail.me.com", "mac.com": "imap.mail.me.com",
 }
 
-# SMTP для ответов по серверу IMAP: (хост, порт). 465 — SSL сразу, 587 — STARTTLS.
+# SMTP for replies by IMAP server: (host, port). 465 is direct SSL, 587 is STARTTLS.
 SMTP_BY_IMAP = {
     GMAIL_HOST: ("smtp.gmail.com", 465),
     "imap.mail.ru": ("smtp.mail.ru", 465),
@@ -51,15 +51,15 @@ class Account:
     host: str
     port: int = 993
     folder: str = "INBOX"
-    sent_folder: str = ""   # пусто — найти по атрибуту SPECIAL-USE «Sent»
-    smtp_host: str = ""     # пусто — отвечать с этого ящика нельзя
+    sent_folder: str = ""   # empty: find by the SPECIAL-USE "Sent" attribute
+    smtp_host: str = ""     # empty: replying from this mailbox is not possible
     smtp_port: int = 465
 
     @property
     def is_gmail(self) -> bool:
         return self.host == GMAIL_HOST
 
-    def __repr__(self) -> str:  # пароль не должен попасть в лог
+    def __repr__(self) -> str:  # the password must not reach the log
         return f"Account({self.name}, {self.host}:{self.port}/{self.folder})"
 
 
@@ -68,7 +68,7 @@ def _env(key: str, default: str = "") -> str:
 
 
 def load_accounts() -> tuple[list[Account], list[str]]:
-    """(ящики, ошибки конфигурации)."""
+    """(mailboxes, config errors)."""
     explicit = _env("MAIL_ACCOUNTS")
     if explicit:
         names = [n.strip() for n in explicit.split(",") if n.strip()]
@@ -78,7 +78,7 @@ def load_accounts() -> tuple[list[Account], list[str]]:
     for name in names:
         p = name.upper().replace("-", "_").replace(".", "_")
         user = _env(f"{p}_USER")
-        # пароли приложений Google показываются с пробелами — убираем их
+        # Google app passwords are shown with spaces; strip them
         password = (_env(f"{p}_APP_PASSWORD") or _env(f"{p}_PASSWORD")).replace(" ", "")
         host = _env(f"{p}_HOST")
         if not host:
@@ -87,7 +87,7 @@ def load_accounts() -> tuple[list[Account], list[str]]:
             host = GMAIL_HOST
         missing = [k for k, v in ((f"{p}_USER", user), (f"{p}_APP_PASSWORD", password), (f"{p}_HOST", host)) if not v]
         if missing:
-            errors.append(f"{name}: не заданы {', '.join(missing)}")
+            errors.append(f"{name}: not set: {', '.join(missing)}")
             continue
         smtp_host, smtp_port = SMTP_BY_IMAP.get(host, ("", 465))
         smtp_host = _env(f"{p}_SMTP_HOST", smtp_host)
@@ -100,7 +100,7 @@ def load_accounts() -> tuple[list[Account], list[str]]:
 
 
 def discover() -> list[str]:
-    """Имена ящиков по парам <ПРЕФИКС>_USER + <ПРЕФИКС>_APP_PASSWORD (или _PASSWORD) в окружении."""
+    """Mailbox names from <PREFIX>_USER + <PREFIX>_APP_PASSWORD (or _PASSWORD) pairs in the environment."""
     skip = {"TG", "BOT", "CLAUDE", "GOOGLE", "MAIL"}
     names = []
     for key in sorted(os.environ):

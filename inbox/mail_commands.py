@@ -1,15 +1,15 @@
-"""Команды почты из листа «Исходящие» (работает в сборщике почты, inbox-mail).
+"""Mail commands from the "Outbox" sheet (runs in the mail collector, inbox-mail).
 
-Команды: «в корзину», «прочитано», «переместить» (папка — в колонке «текст»), «в архив».
-Берутся только строки со статусом «подтверждено». Колонка «чат»:
-- id строки «Входящих» (gmail-main:1:6412) — одно письмо, выполняется сразу;
-- Message-ID (<...@...>) — одно письмо во «Входящих» ящика, выполняется сразу;
-- IMAP-поиск (FROM duolingo.com BEFORE 01-Jan-2026) — ящик в колонке «источник»
-  или префиксом «gmail-main: FROM ...». Сначала только считаем: в «результат» —
-  число писем и примеры, статус «ждёт подтверждения». Действие — только после
-  повторного «подтверждено», и только над теми письмами, что нашлись при подсчёте.
+Commands: "trash", "read", "move" (folder in the "text" column), "archive".
+Only rows with status "confirmed" are taken. The "chat" column holds:
+- an "Inbox" row id (gmail-main:1:6412): one email, done right away;
+- a Message-ID (<...@...>): one email in the mailbox INBOX, done right away;
+- an IMAP search (FROM duolingo.com BEFORE 01-Jan-2026): mailbox in the "source" column
+  or as a prefix "gmail-main: FROM ...". First we only count: "result" gets the
+  number of emails and examples, status "awaiting confirmation". The action runs only after
+  a second "confirmed", and only on the emails found during the count.
 
-Навсегда ничего не удаляется (см. mail_actions). Состояние строк — в kv (mailcmd:<id>).
+Nothing is deleted for good (see mail_actions). Row state lives in kv (mailcmd:<id>).
 """
 import asyncio
 import hashlib
@@ -24,29 +24,22 @@ from .sheets import with_retry
 log = logging.getLogger("mail.commands")
 
 POLL = 60
-CONFIRMED, WAITING, RUNNING = "подтверждено", "ждёт подтверждения", "выполняется"
-DONE, ERROR = "выполнено", "ошибка"
+CONFIRMED, WAITING, RUNNING = "confirmed", "awaiting confirmation", "running"
+DONE, ERROR = "done", "error"
 COMMANDS = {
-    "в корзину": A.TRASH_CMD, "корзина": A.TRASH_CMD, "удалить": A.TRASH_CMD,
-    "прочитано": A.READ_CMD, "прочитать": A.READ_CMD, "прочитал": A.READ_CMD,
-    "переместить": A.MOVE_CMD, "в папку": A.MOVE_CMD,
-    "в архив": A.ARCHIVE_CMD, "архив": A.ARCHIVE_CMD, "архивировать": A.ARCHIVE_CMD,
+    "trash": A.TRASH_CMD, "delete": A.TRASH_CMD,
+    "read": A.READ_CMD,
+    "move": A.MOVE_CMD,
+    "archive": A.ARCHIVE_CMD,
 }
-VERB = {A.TRASH_CMD: "в корзину", A.READ_CMD: "прочитано", A.MOVE_CMD: "переместить", A.ARCHIVE_CMD: "в архив"}
-# статус строки «Входящих» после действия (закрывает её в панели)
-ROW_STATUS = {A.TRASH_CMD: "в корзине", A.READ_CMD: "увидено", A.MOVE_CMD: "увидено", A.ARCHIVE_CMD: "увидено"}
-CLOSED = ("отвечено", "увидено", "в корзине")
-
-
-def plural(n: int, one: str, few: str, many: str) -> str:
-    n = abs(n) % 100
-    if 11 <= n <= 19:
-        return many
-    return one if n % 10 == 1 else few if 2 <= n % 10 <= 4 else many
+VERB = {A.TRASH_CMD: "trash", A.READ_CMD: "read", A.MOVE_CMD: "move", A.ARCHIVE_CMD: "archive"}
+# status of the "Inbox" row after the action (closes it in the panel)
+ROW_STATUS = {A.TRASH_CMD: "trashed", A.READ_CMD: "seen", A.MOVE_CMD: "seen", A.ARCHIVE_CMD: "seen"}
+CLOSED = ("answered", "seen", "trashed")
 
 
 def letters(n: int) -> str:
-    return f"{n} {plural(n, 'письмо', 'письма', 'писем')}"
+    return f"{n} email" if n == 1 else f"{n} emails"
 
 
 class BadRow(Exception):
@@ -58,45 +51,45 @@ class Commands:
         self.pipe, self.conn = pipe, pipe.conn
         self.acc = {a.name: a for a in accounts}
 
-    # ---------- разбор строки ----------
+    # ---------- row parsing ----------
     def parse(self, r: dict) -> dict:
-        """→ {action, arg, mode: row|msgid|search, account, ...}. BadRow — ошибка в строке."""
-        action = COMMANDS[(r.get("команда") or "").strip().lower()]
-        arg = (r.get("текст") or "").strip()
-        chat = " ".join((r.get("чат") or "").split())
-        src = (r.get("источник") or "").strip().lower()
+        """→ {action, arg, mode: row|msgid|search, account, ...}. BadRow means an error in the row."""
+        action = COMMANDS[(r.get("command") or "").strip().lower()]
+        arg = (r.get("text") or "").strip()
+        chat = " ".join((r.get("chat") or "").split())
+        src = (r.get("source") or "").strip().lower()
         if not chat:
-            raise BadRow("пустая колонка «чат»: нужен id строки, Message-ID или IMAP-поиск")
+            raise BadRow("empty \"chat\" column: need a row id, a Message-ID or an IMAP search")
         if action == A.MOVE_CMD and not arg:
-            raise BadRow("для «переместить» укажите папку в колонке «текст»")
+            raise BadRow("for \"move\" put the folder in the \"text\" column")
         row = self.conn.execute("SELECT * FROM messages WHERE id=?", (chat,)).fetchone()
         if row is not None:
             meta = db.loads(row["meta"], {}) or {}
             if row["source"] not in self.acc or not meta.get("uid"):
-                raise BadRow(f"строка {chat} — не письмо ({row['source']}); команды почты только для ящиков")
+                raise BadRow(f"row {chat} is not an email ({row['source']}); mail commands work only for mailboxes")
             if src and src != row["source"]:
-                raise BadRow(f"источник «{src}» не совпадает с ящиком строки «{row['source']}»")
+                raise BadRow(f"source \"{src}\" does not match the row's mailbox \"{row['source']}\"")
             return dict(action=action, arg=arg, mode="row", account=row["source"], row_id=chat,
                         folder=meta.get("folder") or self.acc[row["source"]].folder,
                         uidvalidity=meta.get("uidvalidity"), uid=meta.get("uid"),
                         message_id=meta.get("message_id"))
         m = re.match(r"^([a-z0-9_-]+)\s*:\s*(.+)$", chat, re.I)
-        if m and m.group(1).lower() in self.acc:  # «gmail-main: FROM ...»
+        if m and m.group(1).lower() in self.acc:  # "gmail-main: FROM ..."
             if src and src != m.group(1).lower():
-                raise BadRow(f"ящик в «чате» ({m.group(1)}) и в «источнике» ({src}) разные")
+                raise BadRow(f"mailbox in \"chat\" ({m.group(1)}) and in \"source\" ({src}) differ")
             src, chat = m.group(1).lower(), m.group(2).strip()
         if src and src not in self.acc:
-            raise BadRow(f"ящик «{src}» не найден; есть: {', '.join(sorted(self.acc))}")
+            raise BadRow(f"mailbox \"{src}\" not found; available: {', '.join(sorted(self.acc))}")
         if re.fullmatch(r"<?[^\s<>@]+@[^\s<>@]+>?", chat):
             mid = chat if chat.startswith("<") else f"<{chat.strip('<>')}>"
             return dict(action=action, arg=arg, mode="msgid", account=src or None, message_id=mid)
         if not src:
-            raise BadRow("для IMAP-поиска укажите ящик: колонка «источник» или «gmail-main: FROM ...»")
+            raise BadRow("for an IMAP search, give the mailbox: the \"source\" column or \"gmail-main: FROM ...\"")
         return dict(action=action, arg=arg, mode="search", account=src, query=chat)
 
     @staticmethod
     def sig(r: dict) -> str:
-        key = [(r.get(k) or "").strip() for k in ("команда", "источник", "чат", "текст")]
+        key = [(r.get(k) or "").strip() for k in ("command", "source", "chat", "text")]
         return hashlib.sha1(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:16]
 
     def state(self, sid: str) -> dict | None:
@@ -105,9 +98,9 @@ class Commands:
     def save(self, sid: str, st: dict) -> None:
         db.kv_set(self.conn, f"mailcmd:{sid}", json.dumps(st, ensure_ascii=False))
 
-    # ---------- цикл ----------
+    # ---------- loop ----------
     async def run(self) -> None:
-        log.info("Команды почты из «Исходящих»: проверка раз в %d с", POLL)
+        log.info("Mail commands from \"Outbox\": checking every %d s", POLL)
         await asyncio.sleep(10)
         while True:
             try:
@@ -115,7 +108,7 @@ class Commands:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("Команды почты: ошибка опроса")
+                log.exception("Mail commands: polling error")
             await asyncio.sleep(POLL)
 
     async def poll(self) -> None:
@@ -124,18 +117,18 @@ class Commands:
             return
         rows = await asyncio.to_thread(with_retry, sh.outbox_rows)
         for rownum, r in rows:
-            if (r.get("статус") or "").strip().lower() != CONFIRMED:
+            if (r.get("status") or "").strip().lower() != CONFIRMED:
                 continue
-            if (r.get("команда") or "").strip().lower() not in COMMANDS:
-                continue  # ответы — бот, «отписаться» — отдельно
+            if (r.get("command") or "").strip().lower() not in COMMANDS:
+                continue  # replies are handled by the bot, "unsubscribe" separately
             try:
                 await self.row(sh, rownum, r)
             except Exception as e:
-                log.error("«Исходящие», строка %d: %s: %s", rownum, type(e).__name__, e)
+                log.error("\"Outbox\", row %d: %s: %s", rownum, type(e).__name__, e)
 
     async def write(self, sh, rownum: int, sid: str, status: str, result: str) -> None:
         await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
-                                {"статус": status, "результат": result[:45000]}, sid)
+                                {"status": status, "result": result[:45000]}, sid)
 
     async def row(self, sh, rownum: int, r: dict) -> None:
         sid = (r.get("id") or "").strip()
@@ -145,9 +138,9 @@ class Commands:
         sig = self.sig(r)
         st = self.state(sid)
         if st and st.get("sig") == sig and st.get("stage") in ("done", "error", "running"):
-            # уже выполнено (статус в листе не записался) — повторно не делаем
+            # already done (status was not written to the sheet): don't repeat
             if st["stage"] == "running":
-                st.update(stage="error", result="выполнение прервано перезапуском: проверьте ящик и создайте строку заново")
+                st.update(stage="error", result="interrupted by a restart: check the mailbox and create the row again")
                 self.save(sid, st)
             await self.write(sh, rownum, sid, DONE if st["stage"] == "done" else ERROR, st.get("result", ""))
             return
@@ -159,15 +152,15 @@ class Commands:
             return
         if cmd["mode"] == "search":
             if st and st.get("sig") == sig and st.get("stage") == "waiting":
-                await self.execute(sh, rownum, sid, sig, cmd, st)  # второе «подтверждено»
+                await self.execute(sh, rownum, sid, sig, cmd, st)  # second "confirmed"
             else:
                 await self.count(sh, rownum, sid, sig, cmd)
             return
         await self.execute(sh, rownum, sid, sig, cmd, await self.locate(cmd))
 
-    # ---------- поиск / подсчёт ----------
+    # ---------- search / count ----------
     async def locate(self, cmd: dict) -> dict:
-        """Одно письмо (строка «Входящих» или Message-ID) → {account, folder, uidvalidity, uids}."""
+        """One email ("Inbox" row or Message-ID) → {account, folder, uidvalidity, uids}."""
         if cmd["mode"] == "row":
             acc = self.acc[cmd["account"]]
             if cmd.get("uidvalidity") and cmd.get("uid"):
@@ -180,15 +173,15 @@ class Commands:
                 f = await asyncio.to_thread(A.find_message_id, self.acc[name], cmd["message_id"],
                                             cmd.get("folder"))
             except Exception as e:
-                log.warning("%s: поиск Message-ID не удался: %s", name, e)
+                log.warning("%s: Message-ID search failed: %s", name, e)
                 continue
             if f.uids:
                 hits.append((name, f))
         if not hits:
-            return dict(error="письмо с таким Message-ID не найдено во «Входящих» ящиков")
+            return dict(error="no email with this Message-ID in the mailbox INBOXes")
         if len(hits) > 1:
-            return dict(error="письмо есть в нескольких ящиках ("
-                        + ", ".join(n for n, _ in hits) + "): укажите ящик в колонке «источник»")
+            return dict(error="the email is in several mailboxes ("
+                        + ", ".join(n for n, _ in hits) + "): put the mailbox in the \"source\" column")
         name, f = hits[0]
         return dict(account=name, folder=f.folder, uidvalidity=f.uidvalidity, uids=f.uids,
                     what=(f.samples[0] if f.samples else cmd["message_id"]))
@@ -198,26 +191,26 @@ class Commands:
         try:
             f = await asyncio.to_thread(A.search, acc, cmd["query"])
         except Exception as e:
-            msg = f"поиск не выполнился: {type(e).__name__}: {str(e)[:300]}"
+            msg = f"search failed: {type(e).__name__}: {str(e)[:300]}"
             self.save(sid, {"sig": sig, "stage": "error", "result": msg})
             await self.write(sh, rownum, sid, ERROR, msg)
             return
         if not f.uids:
-            msg = f"{acc.name}, «{f.folder}»: ничего не найдено"
+            msg = f"{acc.name}, \"{f.folder}\": nothing found"
             self.save(sid, {"sig": sig, "stage": "done", "result": msg})
             await self.write(sh, rownum, sid, DONE, msg)
             return
-        verb = VERB[cmd["action"]] + (f" «{cmd['arg']}»" if cmd["action"] == A.MOVE_CMD else "")
-        lines = [f"Найдено {letters(len(f.uids))} в {acc.name}, «{f.folder}». Последние:"]
+        verb = VERB[cmd["action"]] + (f" \"{cmd['arg']}\"" if cmd["action"] == A.MOVE_CMD else "")
+        lines = [f"Found {letters(len(f.uids))} in {acc.name}, \"{f.folder}\". Latest:"]
         lines += [f"• {s}" for s in f.samples]
-        lines.append(f"Чтобы выполнить «{verb}» для этих писем, снова поставьте статус «подтверждено».")
-        # сначала лист, потом состояние: если лист не записался, повторное «подтверждено» не сработает вслепую
+        lines.append(f"To run \"{verb}\" on these emails, set the status to \"confirmed\" again.")
+        # sheet first, then state: if the sheet write fails, a repeated "confirmed" won't act blindly
         await self.write(sh, rownum, sid, WAITING, "\n".join(lines))
         self.save(sid, {"sig": sig, "stage": "waiting", "account": acc.name, "folder": f.folder,
                         "uidvalidity": f.uidvalidity, "uids": f.uids, "counted_at": db.now()})
-        log.info("«Исходящие» %s: найдено %d (%s), ждёт подтверждения", sid, len(f.uids), acc.name)
+        log.info("\"Outbox\" %s: found %d (%s), awaiting confirmation", sid, len(f.uids), acc.name)
 
-    # ---------- выполнение ----------
+    # ---------- execution ----------
     async def execute(self, sh, rownum: int, sid: str, sig: str, cmd: dict, loc: dict) -> None:
         if loc.get("error"):
             self.save(sid, {"sig": sig, "stage": "error", "result": loc["error"]})
@@ -231,26 +224,26 @@ class Commands:
                                                  loc["uidvalidity"], loc["uids"], cmd["arg"])
         except Exception as e:
             msg = f"{type(e).__name__}: {str(e)[:300]}"
-            log.error("«Исходящие» %s: %s", sid, msg)
+            log.error("\"Outbox\" %s: %s", sid, msg)
             self.save(sid, {"sig": sig, "stage": "error", "result": msg})
             await self.write(sh, rownum, sid, ERROR, msg)
             return
         n, total = len(done), len(loc["uids"])
         if not done:
-            msg = f"{acc.name}: письма уже не в «{loc['folder']}» (перемещены или удалены раньше)"
+            msg = f"{acc.name}: the emails are no longer in \"{loc['folder']}\" (moved or deleted earlier)"
         elif cmd["action"] == A.READ_CMD:
-            msg = f"{acc.name}: отмечено прочитанным {letters(n)}"
+            msg = f"{acc.name}: marked as read: {letters(n)}"
         else:
-            msg = f"{acc.name}: {letters(n)} → «{dest}»"
+            msg = f"{acc.name}: {letters(n)} → \"{dest}\""
         if done and n < total:
-            msg += f" (ещё {total - n} уже не было в папке)"
+            msg += f" ({total - n} more were no longer in the folder)"
         self.save(sid, {"sig": sig, "stage": "done", "result": msg})
         await self.write(sh, rownum, sid, DONE, msg)
-        log.info("«Исходящие» %s: %s", sid, msg)
+        log.info("\"Outbox\" %s: %s", sid, msg)
         await self.close_rows(acc.name, loc["folder"], loc["uidvalidity"], done, ROW_STATUS[cmd["action"]])
 
     async def close_rows(self, source: str, folder: str, uidvalidity: int, uids: list[int], status: str) -> None:
-        """Строки «Входящих» этих писем — новый статус (уходят из панели), уведомления — закрыть."""
+        """Set a new status on the "Inbox" rows of these emails (they leave the panel) and close notifications."""
         if not uids:
             return
         ids = []
@@ -259,7 +252,7 @@ class Commands:
             m = db.loads(r["meta"], {}) or {}
             if (m.get("uid") in uids and str(m.get("uidvalidity")) == str(uidvalidity)
                     and (m.get("folder") or folder) == folder and r["status"] != status
-                    and not (status == "увидено" and r["status"] in CLOSED)):
+                    and not (status == "seen" and r["status"] in CLOSED)):
                 ids.append(r["id"])
         if not ids:
             return
@@ -281,4 +274,4 @@ class Commands:
             try:
                 await asyncio.to_thread(with_retry, sh.set_status, ids, status)
             except Exception as e:
-                log.error("Статус «%s» не записался в таблицу: %s", status, e)
+                log.error("Status \"%s\" was not written to the sheet: %s", status, e)

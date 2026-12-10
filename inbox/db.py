@@ -1,7 +1,7 @@
-"""Локальная SQLite: очередь сообщений, оценки, уведомления, состояние сборщика.
+"""Local SQLite: message queue, evaluations, notifications, collector state.
 
-Таблица в Google — зеркало для людей; источник правды для повторов здесь.
-Оба процесса (сборщик и бот) работают с одной БД в режиме WAL.
+The Google Sheet is a mirror for people; the source of truth for retries is here.
+Both processes (collector and bot) use the same DB in WAL mode.
 """
 import json
 import sqlite3
@@ -19,20 +19,20 @@ CREATE TABLE IF NOT EXISTS messages (
     chat_id INTEGER NOT NULL,
     msg_id INTEGER NOT NULL,
     sender TEXT,
-    text TEXT,                        -- полный текст (в таблицу идёт обрезанный)
+    text TEXT,                        -- full text (the sheet gets a shortened one)
     ts INTEGER NOT NULL,              -- unix time
     media_kind TEXT,                  -- photo / voice / video / audio / document / sticker / ...
     media_path TEXT,
-    media_text TEXT,                  -- расшифровка голосового/видео, название трека и т.п.
-    frames TEXT,                      -- JSON-список путей к кадрам видео
-    eval_status TEXT NOT NULL DEFAULT 'не оценено',  -- не оценено / оценено
+    media_text TEXT,                  -- voice/video transcript, track title, etc.
+    frames TEXT,                      -- JSON list of video frame paths
+    eval_status TEXT NOT NULL DEFAULT 'pending',  -- pending / evaluated
     eval_attempts INTEGER NOT NULL DEFAULT 0,
     importance INTEGER,
     summary TEXT,
     reason TEXT,
     lesson TEXT,
     draft TEXT,
-    status TEXT NOT NULL DEFAULT 'новое',
+    status TEXT NOT NULL DEFAULT 'new',
     sheet_synced INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
@@ -41,21 +41,21 @@ CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, msg_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_ids TEXT NOT NULL,        -- JSON-список id из messages
+    message_ids TEXT NOT NULL,        -- JSON list of ids from messages
     importance INTEGER NOT NULL,
     body TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending',  -- pending / active / digest / acked / done
     sends INTEGER NOT NULL DEFAULT 0,
-    next_at INTEGER,                  -- когда слать следующий пуш
+    next_at INTEGER,                  -- when to send the next push
     created_at INTEGER NOT NULL,
     acked_at INTEGER,
-    bot_msg_ids TEXT NOT NULL DEFAULT '[]',  -- сообщения бота с кнопкой (чтобы убрать кнопку после «Прочитал»)
-    sheet_done INTEGER NOT NULL DEFAULT 0    -- статус «увидено» записан в таблицу
+    bot_msg_ids TEXT NOT NULL DEFAULT '[]',  -- bot messages with the button (to remove it after "Read")
+    sheet_done INTEGER NOT NULL DEFAULT 0    -- status "seen" written to the sheet
 );
 CREATE INDEX IF NOT EXISTS idx_notif_state ON notifications(state, next_at);
 
--- Короткая лента переписки для контекста оценки там, где историю нельзя
--- запросить у сервера (WhatsApp): входящие и то, что Глеб написал с телефона.
+-- Short chat feed as evaluation context where history can't be fetched
+-- from the server (WhatsApp): incoming messages and what Gleb wrote from his phone.
 CREATE TABLE IF NOT EXISTS chat_log (
     chat_key TEXT NOT NULL,
     ts INTEGER NOT NULL,
@@ -64,49 +64,49 @@ CREATE TABLE IF NOT EXISTS chat_log (
 );
 CREATE INDEX IF NOT EXISTS idx_chatlog ON chat_log(chat_key, ts);
 
--- Ответы Глеба (этап 6). Бот или лист «Исходящие» кладут сюда подтверждённый текст,
--- отправляет процесс, которому принадлежит источник: Telegram — сборщик (сессия Telethon),
--- почта — сборщик почты (SMTP). Бот потом показывает итог.
+-- Gleb's replies (stage 6). The bot or the "Outbox" sheet puts the confirmed text here;
+-- the process that owns the source sends it: Telegram by the collector (Telethon session),
+-- mail by the mail collector (SMTP). The bot then shows the result.
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     origin TEXT NOT NULL,             -- bot / sheet
-    sheet_id TEXT UNIQUE,             -- id строки листа «Исходящие» (защита от повторной отправки)
-    target_id TEXT NOT NULL,          -- messages.id, на что отвечаем
+    sheet_id TEXT UNIQUE,             -- row id in the "Outbox" sheet (guards against sending twice)
+    target_id TEXT NOT NULL,          -- messages.id we are replying to
     source TEXT NOT NULL,
     text TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,             -- draft / confirmed / sending / sent / error / cancelled
     result TEXT,
-    preview TEXT,                     -- текст предпросмотра в боте
-    bot_msg_id INTEGER,               -- сообщение бота с предпросмотром
-    notified INTEGER NOT NULL DEFAULT 0,  -- итог показан в боте / записан в лист
+    preview TEXT,                     -- preview text in the bot
+    bot_msg_id INTEGER,               -- bot message with the preview
+    notified INTEGER NOT NULL DEFAULT 0,  -- result shown in the bot / written to the sheet
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     sent_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, source);
 
--- Служебные предупреждения сборщиков (alerts.py): бот показывает их строкой «⚠️» в панели.
+-- Collector service warnings (alerts.py): the bot shows them as a "⚠️" line in the panel.
 CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    shown INTEGER NOT NULL DEFAULT 0,      -- панель уже переслана со звуком
-    dismissed INTEGER NOT NULL DEFAULT 0   -- нажато «✓ Понял»
+    shown INTEGER NOT NULL DEFAULT 0,      -- panel already re-sent with sound
+    dismissed INTEGER NOT NULL DEFAULT 0   -- "✓ Got it" pressed
 );
 
--- Ожидающие встречи (pending.py): что Глеб предложил или на что согласился.
+-- Pending meetings (pending.py): what Gleb proposed or agreed to.
 CREATE TABLE IF NOT EXISTS pending_meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_key TEXT NOT NULL,
     source TEXT NOT NULL,
-    message_id TEXT NOT NULL,         -- строка messages, на которую отвечали
+    message_id TEXT NOT NULL,         -- messages row that was replied to
     who TEXT NOT NULL,
     kind TEXT NOT NULL,               -- lesson / interview / personal / other
     action TEXT NOT NULL DEFAULT 'new',   -- new / reschedule / cancel
-    original TEXT,                    -- JSON {date, start}: исходное время урока (перенос, отмена)
+    original TEXT,                    -- JSON {date, start}: original lesson time (move, cancel)
     topic TEXT,
-    slots TEXT NOT NULL,              -- JSON [{start, end}] по Бангкоку
-    slot TEXT,                        -- JSON {start, end}: согласованный слот
+    slots TEXT NOT NULL,              -- JSON [{start, end}] in Bangkok time
+    slot TEXT,                        -- JSON {start, end}: agreed slot
     student_id TEXT,
     status TEXT NOT NULL,             -- proposed / agreed / scheduled / dropped
     agreed_by TEXT,                   -- me / them
@@ -118,9 +118,9 @@ CREATE TABLE IF NOT EXISTS pending_meetings (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_chat ON pending_meetings(chat_key, status);
 
--- Лист «Обмен» с Daily Tracker (exchange.py): строки в обе стороны и их судьба.
+-- "Exchange" sheet with Daily Tracker (exchange.py): rows in both directions and their fate.
 CREATE TABLE IF NOT EXISTS exchange (
-    id TEXT PRIMARY KEY,              -- U-YYYYMMDD-NN (наши) или id строки от DT
+    id TEXT PRIMARY KEY,              -- U-YYYYMMDD-NN (ours) or row id from DT
     created_at INTEGER NOT NULL,
     origin TEXT NOT NULL,             -- UI / DT
     type TEXT NOT NULL,               -- lesson_added / lesson_moved / lesson_cancelled / payment_claimed / payment_reminder
@@ -128,40 +128,40 @@ CREATE TABLE IF NOT EXISTS exchange (
     who TEXT,
     summary TEXT,
     lesson_date TEXT,
-    source_msg TEXT,                  -- id строки «Входящих»
+    source_msg TEXT,                  -- row id in "Inbox"
     status TEXT NOT NULL,             -- new / taken / done / rejected
     result TEXT,
     processed_at INTEGER,
-    synced INTEGER NOT NULL DEFAULT 0,    -- 0: изменение ещё не записано в лист
-    draft TEXT,                       -- payment_reminder: текст напоминания
-    chat_key TEXT,                    -- payment_reminder: куда отправлять
+    synced INTEGER NOT NULL DEFAULT 0,    -- 0: change not yet written to the sheet
+    draft TEXT,                       -- payment_reminder: reminder text
+    chat_key TEXT,                    -- payment_reminder: where to send
     outbox_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_exchange_status ON exchange(origin, status);
 
--- Лист «Контакты»: чей это чат (ученик, родитель, другое). Один вопрос на чат.
+-- "Contacts" sheet: whose chat this is (student, parent, other). One question per chat.
 CREATE TABLE IF NOT EXISTS contacts (
     chat_key TEXT PRIMARY KEY,
     source TEXT NOT NULL,
     address TEXT,
     name TEXT,
     student_id TEXT,
-    role TEXT NOT NULL,               -- ученик / родитель / другое
+    role TEXT NOT NULL,               -- student / parent / other
     created_at INTEGER NOT NULL,
     synced INTEGER NOT NULL DEFAULT 0
 );
 """
 
 
-# Колонки, добавленные позже (этап 2: почта)
+# Columns added later (stage 2: mail)
 MIGRATIONS = {
     "messages": {
-        "chat_key": "TEXT",   # ключ debounce/группировки: tg:<chat_id>, gmail-main:<адрес>
-        "kind": "TEXT",       # тип: личное / письмо / рассылка / промо
-        "meta": "TEXT",       # JSON: тема, Message-ID, List-Unsubscribe и т.п.
-        "topic": "TEXT",      # тема в 4–6 словах для панели бота
-        "category": "TEXT",   # учёба / работа / ученики / личное / прочее (фильтры панели)
-        "meeting": "TEXT",    # JSON {meeting, analysis}: предложение встретиться и сверка с календарём
+        "chat_key": "TEXT",   # debounce/grouping key: tg:<chat_id>, gmail-main:<address>
+        "kind": "TEXT",       # kind: personal / email / newsletter / promo
+        "meta": "TEXT",       # JSON: subject, Message-ID, List-Unsubscribe, etc.
+        "topic": "TEXT",      # topic in 4–6 words for the bot panel
+        "category": "TEXT",   # study / work / students / personal / other (panel filters)
+        "meeting": "TEXT",    # JSON {meeting, analysis}: meeting proposal and calendar check
     },
 }
 

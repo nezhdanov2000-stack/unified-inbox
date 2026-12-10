@@ -1,11 +1,11 @@
-"""Журнал действий: data/actions.log, по одной JSON-строке на действие.
+"""Action log: data/actions.log, one JSON line per action.
 
-Пишутся все отправки ответов (подтверждение, итог) и все изменения календаря
-(создание, перенос, удаление события). Паролей, токенов и ключей здесь нет:
-в журнал передаются только явно перечисленные поля.
+It records every reply sent (confirmation, result) and every calendar change
+(event created, moved, deleted). No passwords, tokens or keys here:
+only explicitly listed fields go into the log.
 
-Несколько сервисов пишут в один файл: строка короче PIPE_BUF дописывается
-одним вызовом write в режиме append, поэтому строки не перемешиваются.
+Several services write to the same file: a line shorter than PIPE_BUF is appended
+with a single write call in append mode, so lines never interleave.
 """
 import json
 import logging
@@ -34,4 +34,4 @@ def record(action: str, **fields) -> None:
         finally:
             os.close(fd)
     except OSError as e:
-        log.error("Журнал действий не записался: %s", e)
+        log.error("Failed to write the action log: %s", e)

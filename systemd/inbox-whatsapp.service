@@ -2,21 +2,21 @@
 Description=Unified inbox: WhatsApp collector (Baileys, read-only) + Claude evaluator
 After=network-online.target
 Wants=network-online.target
-# падения процесса (код 1) перезапускаются, но не больше 3 раз за час
+# process crashes (code 1) are restarted, but at most 3 times per hour
 StartLimitIntervalSec=3600
 StartLimitBurst=3
 
 [Service]
 Type=simple
 WorkingDirectory=%h/unified-inbox
-# node из nvm systemd не видит: PATH с ним задаёт scripts/install_services.sh
-# в inbox-whatsapp.service.d/node.conf
+# systemd does not see node from nvm: scripts/install_services.sh sets a PATH with it
+# in inbox-whatsapp.service.d/node.conf
 ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.wa_collector
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=60
-# код 2: устройство отключено, нужен вход или нет связи — уведомление ушло в бот,
-# сами не переподключаемся
+# code 2: device disconnected, login needed or no connection — a notification went to the bot,
+# we do not reconnect by ourselves
 RestartPreventExitStatus=2
 KillMode=mixed
 TimeoutStopSec=20

@@ -1,22 +1,22 @@
-"""Google Календарь: занятость и свободные окна (только чтение).
+"""Google Calendar: busy times and free slots (read only).
 
-Имя не calendar.py: оно закрыло бы стандартный модуль Python `calendar`.
+Not named calendar.py: that would shadow the standard Python module `calendar`.
 
-- get_busy(start, end) — события всех CALENDAR_BUSY_IDS через events.list
-  (нужны названия и цвет, поэтому не freebusy).
-- free_slots(day_from, day_to, duration) — свободные окна в пределах дня
-  MEET_EARLIEST..MEET_LATEST, без запаса между встречами (занятия идут встык).
-- check_option(start, end, busy) — что мешает варианту.
+- get_busy(start, end) — events of all CALENDAR_BUSY_IDS via events.list
+  (titles and colors are needed, so not freebusy).
+- free_slots(day_from, day_to, duration) — free slots within the day
+  MEET_EARLIEST..MEET_LATEST, no buffer between meetings (lessons go back to back).
+- check_option(start, end, busy) — what blocks an option.
 
-Пояс Asia/Bangkok. События на весь день не считаются занятостью, если это не
-отпуск или отъезд. Отменённые, «свободно» (transparent) и отклонённые мной не считаются.
-Событие с заданным iCalUID (то самое приглашение, уже стоящее в календаре
-как предварительное) можно исключить.
+Time zone Asia/Bangkok. All-day events do not count as busy unless they are
+a vacation or a trip. Cancelled, "free" (transparent) and declined events do not count.
+An event with a given iCalUID (the same invitation, already in the calendar
+as tentative) can be excluded.
 
-Доступ: сервисный аккаунт (GOOGLE_SA_FILE), календари открыты ему владельцем.
-Запись (только основной календарь CALENDAR_PRIMARY_ID и только после нажатия
-Глеба в панели, см. pending.py): create_event, find_lesson, move_event, delete_event.
-Уроки — зелёные (colorId 10, как существующие), остальные встречи — никогда не зелёные.
+Access: a service account (GOOGLE_SA_FILE); the owner shared the calendars with it.
+Writes (only to the primary calendar CALENDAR_PRIMARY_ID and only after Gleb
+taps a button in the panel, see pending.py): create_event, find_lesson, move_event, delete_event.
+Lessons are green (colorId 10, like the existing ones); other meetings are never green.
 """
 import logging
 import re
@@ -36,17 +36,18 @@ API = "https://www.googleapis.com/calendar/v3"
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly",
           "https://www.googleapis.com/auth/spreadsheets.readonly"]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
-LESSON_COLOR = "10"            # «базилик»: так размечены уроки в календаре
-GREEN_COLORS = {"2", "10"}     # шалфей и базилик — для остальных встреч не использовать
-OTHER_COLOR = "7"              # «павлиний»
+LESSON_COLOR = "10"            # "basil": lessons are marked this way in the calendar
+GREEN_COLORS = {"2", "10"}     # sage and basil: never use for other meetings
+OTHER_COLOR = "7"              # "peacock"
 REMINDER_MIN = 30
-# цвета событий Google (colorId)
-COLORS = {"1": "лавандовый", "2": "шалфей", "3": "виноградный", "4": "фламинго", "5": "банановый",
-          "6": "мандариновый", "7": "павлиний", "8": "графитовый", "9": "черничный", "10": "базилик",
-          "11": "томатный"}
-# весь день — занятость, только если это отпуск или отъезд
+# Google event colors (colorId)
+COLORS = {"1": "lavender", "2": "sage", "3": "grape", "4": "flamingo", "5": "banana",
+          "6": "tangerine", "7": "peacock", "8": "graphite", "9": "blueberry", "10": "basil",
+          "11": "tomato"}
+# an all-day event is busy only if it is a vacation or a trip
+# matches Russian and English event titles
 _AWAY = re.compile(r"отпуск|отъезд|уезжа|уеду|поездк|командировк|перел[её]т|в дорог|нет на месте|"
-                   r"vacation|holiday|trip|travel|away|out of office|\booo\b|flight|leave", re.I)
+                   r"vacation|holiday|trip|travel|away|out of office|out of town|\booo\b|flight|leave", re.I)
 
 
 @dataclass
@@ -63,18 +64,18 @@ class Busy:
 
     def short(self) -> str:
         if self.all_day:
-            when = f"{fmt(self.start, False)} весь день"
+            when = f"{fmt(self.start, False)} all day"
         else:
             when = f"{fmt(self.start)}–{self.end:%H:%M}"
-        extra = ", ".join(x for x in (self.color, "предварительно" if self.tentative else "") if x)
+        extra = ", ".join(x for x in (self.color, "tentative" if self.tentative else "") if x)
         return f"{when} {self.title}" + (f" ({extra})" if extra else "")
 
 
-WD = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+WD = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 def fmt(d: datetime, with_time: bool = True) -> str:
-    """«пт 11.12 14:00» — день недели по-русски, без зависимости от локали."""
+    """"Fri 11.12 14:00" — English weekday, independent of the locale."""
     return f"{WD[d.weekday()]} {d:%d.%m}" + (f" {d:%H:%M}" if with_time else "")
 
 
@@ -83,7 +84,7 @@ def _hm(s: str) -> dtime:
     return dtime(h, m)
 
 
-# ---------- чистая логика (тестируется без сети) ----------
+# ---------- pure logic (tested without network) ----------
 def is_away(title: str) -> bool:
     return bool(_AWAY.search(title or ""))
 
@@ -101,7 +102,7 @@ def merge(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, da
 def compute_free(busy: list[Busy], day_from: date, day_to: date, duration: timedelta,
                  earliest: str | None = None, latest: str | None = None,
                  now: datetime | None = None, exclude_uid: str | None = None) -> list[tuple[datetime, datetime]]:
-    """Свободные окна не короче duration по дням day_from..day_to (включительно)."""
+    """Free slots of at least duration on days day_from..day_to (inclusive)."""
     e_t, l_t = _hm(earliest or config.MEET_EARLIEST), _hm(latest or config.MEET_LATEST)
     now = now or datetime.now(TZ)
     blocks = merge([(b.start, b.end) for b in busy if not (exclude_uid and b.ical_uid == exclude_uid)])
@@ -124,7 +125,7 @@ def compute_free(busy: list[Busy], day_from: date, day_to: date, duration: timed
 
 def conflicts(start: datetime, end: datetime, busy: list[Busy], exclude_uid: str | None = None,
               exclude_event: str | None = None) -> list[Busy]:
-    """События, которые пересекаются с [start, end). Встык — не пересечение."""
+    """Events that overlap [start, end). Back to back is not an overlap."""
     return [b for b in busy if b.start < end and start < b.end
             and not (exclude_uid and b.ical_uid == exclude_uid)
             and not (exclude_event and b.event_id == exclude_event)]
@@ -136,7 +137,7 @@ def within_hours(start: datetime, end: datetime) -> bool:
 
 
 def busy_from_items(items: list[dict], calendar: str) -> list[Busy]:
-    """Ответ events.list -> занятость (фильтры: отменённые, свободно, отклонённые, весь день)."""
+    """events.list response -> busy list (filters: cancelled, free, declined, all-day)."""
     out = []
     for ev in items:
         if ev.get("status") == "cancelled" or ev.get("transparency") == "transparent":
@@ -144,7 +145,7 @@ def busy_from_items(items: list[dict], calendar: str) -> list[Busy]:
         me = next((a for a in ev.get("attendees") or [] if a.get("self")), None)
         if me and me.get("responseStatus") == "declined":
             continue
-        title = ev.get("summary") or "(без названия)"
+        title = ev.get("summary") or "(no title)"
         st, en = ev.get("start") or {}, ev.get("end") or {}
         all_day = "date" in st
         if all_day:
@@ -164,7 +165,7 @@ def busy_from_items(items: list[dict], calendar: str) -> list[Busy]:
     return out
 
 
-# ---------- сеть ----------
+# ---------- network ----------
 _session = None
 _lock = threading.Lock()
 
@@ -189,8 +190,8 @@ def _events(cal_id: str, start: datetime, end: datetime) -> list[dict]:
             params["pageToken"] = token
         r = session().get(f"{API}/calendars/{quote(cal_id)}/events", params=params, timeout=30)
         if r.status_code in (403, 404):
-            raise PermissionError(f"нет доступа к календарю {cal_id[:12]}… (HTTP {r.status_code}): "
-                                  "откройте его сервисному аккаунту")
+            raise PermissionError(f"no access to calendar {cal_id[:12]}… (HTTP {r.status_code}): "
+                                  "share it with the service account")
         r.raise_for_status()
         data = r.json()
         items += data.get("items", [])
@@ -200,7 +201,7 @@ def _events(cal_id: str, start: datetime, end: datetime) -> list[dict]:
 
 
 def get_busy(start: datetime, end: datetime, calendars: list[str] | None = None) -> list[Busy]:
-    """Занятость по всем CALENDAR_BUSY_IDS за [start, end), по времени начала."""
+    """Busy events of all CALENDAR_BUSY_IDS in [start, end), sorted by start time."""
     out = []
     for cal in calendars or config.CALENDAR_BUSY_IDS:
         out += busy_from_items(_events(cal, start, end), cal)
@@ -221,11 +222,11 @@ def free_slots(day_from: date, day_to: date, duration: timedelta | int,
 
 
 def check_option(start: datetime, end: datetime, exclude_uid: str | None = None) -> list[Busy]:
-    """Свежая проверка одного варианта по календарю."""
+    """Fresh calendar check of one option."""
     return conflicts(start, end, get_busy(start - timedelta(hours=12), end + timedelta(hours=12)), exclude_uid)
 
 
-# ---------- запись в основной календарь ----------
+# ---------- writing to the primary calendar ----------
 _wsession = None
 
 
@@ -242,16 +243,16 @@ def write_session():
 
 def _primary_url(event_id: str | None = None) -> str:
     if not config.CALENDAR_PRIMARY_ID:
-        raise RuntimeError("CALENDAR_PRIMARY_ID не задан в .env")
+        raise RuntimeError("CALENDAR_PRIMARY_ID is not set in .env")
     url = f"{API}/calendars/{quote(config.CALENDAR_PRIMARY_ID)}/events"
     return url + (f"/{quote(event_id)}" if event_id else "")
 
 
 def _check(r, what: str) -> dict:
     if r.status_code == 403:
-        raise PermissionError(f"{what}: нет права на изменение основного календаря (HTTP 403)")
+        raise PermissionError(f"{what}: no permission to change the primary calendar (HTTP 403)")
     if r.status_code == 404:
-        raise LookupError(f"{what}: событие не найдено (HTTP 404)")
+        raise LookupError(f"{what}: event not found (HTTP 404)")
     r.raise_for_status()
     return r.json() if r.content else {}
 
@@ -268,31 +269,31 @@ def event_body(summary: str, start: datetime, end: datetime, lesson: bool, descr
     if description:
         body["description"] = description
     assert lesson or body["colorId"] not in GREEN_COLORS
-    return body  # без attendees: гостей не приглашаем
+    return body  # no attendees: we never invite guests
 
 
 def create_event(summary: str, start: datetime, end: datetime, lesson: bool, description: str = "") -> dict:
     r = write_session().post(_primary_url(), json=event_body(summary, start, end, lesson, description),
                              params={"sendUpdates": "none"}, timeout=30)
-    return _check(r, "создание события")
+    return _check(r, "creating event")
 
 
 def move_event(event_id: str, start: datetime, end: datetime) -> dict:
     body = {"start": {"dateTime": start.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ},
             "end": {"dateTime": end.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ}}
     r = write_session().patch(_primary_url(event_id), json=body, params={"sendUpdates": "none"}, timeout=30)
-    return _check(r, "перенос события")
+    return _check(r, "moving event")
 
 
 def delete_event(event_id: str) -> None:
     r = write_session().delete(_primary_url(event_id), params={"sendUpdates": "none"}, timeout=30)
     if r.status_code == 410:
-        return  # уже удалено
-    _check(r, "удаление события")
+        return  # already deleted
+    _check(r, "deleting event")
 
 
 def get_event(event_id: str) -> dict:
-    return _check(write_session().get(_primary_url(event_id), timeout=30), "чтение события")
+    return _check(write_session().get(_primary_url(event_id), timeout=30), "reading event")
 
 
 def _norm(s: str) -> str:
@@ -300,7 +301,7 @@ def _norm(s: str) -> str:
 
 
 def pick_lesson(items: list[dict], name: str, start_hint: datetime | None = None) -> dict | None:
-    """Зелёное событие ученика среди events.list (без сети, для тестов)."""
+    """The student's green event among events.list items (no network, for tests)."""
     found = [ev for ev in items
              if ev.get("status") != "cancelled" and "dateTime" in (ev.get("start") or {})
              and ev.get("colorId") == LESSON_COLOR and _norm(ev.get("summary")) == _norm(name)]
@@ -313,20 +314,20 @@ def pick_lesson(items: list[dict], name: str, start_hint: datetime | None = None
 
 
 def find_lesson(name: str, day: date, start_hint: datetime | None = None) -> dict | None:
-    """Зелёное событие урока этого ученика в основном календаре на дату (для переноса и отмены)."""
+    """This student's green lesson event in the primary calendar on a date (for moving and cancelling)."""
     start, end = day_range(day, day)
     r = write_session().get(_primary_url(), params={
         "timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents": "true",
         "orderBy": "startTime", "maxResults": 100, "timeZone": config.MEET_TZ}, timeout=30)
-    return pick_lesson(_check(r, "поиск урока").get("items", []), name, start_hint)
+    return pick_lesson(_check(r, "finding lesson").get("items", []), name, start_hint)
 
 
-# ---------- ученики (таблица Students, только чтение) ----------
+# ---------- students (Students sheet, read only) ----------
 _students: tuple[float, list[dict]] = (0.0, [])
 
 
 def students() -> list[dict]:
-    """[{id, name}] из таблицы Students. Кэш на час; при ошибке — прошлый список."""
+    """[{id, name}] from the Students sheet. Cached for an hour; on error, the previous list."""
     global _students
     if not config.SPREADSHEET_STUDENTS_ID:
         return []
@@ -338,12 +339,13 @@ def students() -> list[dict]:
         gc = gspread.authorize(Credentials.from_service_account_file(str(config.GOOGLE_SA_FILE), scopes=SCOPES))
         values = gc.open_by_key(config.SPREADSHEET_STUDENTS_ID).sheet1.get_all_values()
     except Exception as e:
-        log.warning("Таблица Students не читается: %s", str(e)[:200])
+        log.warning("Cannot read the Students sheet: %s", str(e)[:200])
         return _students[1]
     out = []
     if values:
         hdr = [h.strip().lower() for h in values[0]]
         id_col = next((i for i, h in enumerate(hdr) if h.replace(" ", "") in ("studentid", "id")), 0)
+        # matches Russian and English column headers of the Students sheet
         name_col = next((i for i, h in enumerate(hdr) if h in ("name", "имя", "student", "ученик", "student name")),
                         1 if len(hdr) > 1 else 0)
         for r in values[1:]:

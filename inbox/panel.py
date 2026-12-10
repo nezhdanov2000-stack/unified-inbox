@@ -1,24 +1,24 @@
-"""Панель бота: одно сообщение вместо стопки уведомлений (HTML-разметка Telegram).
+"""Bot panel: one message instead of a pile of notifications (Telegram HTML markup).
 
-Виды (всё в одном сообщении, переходы — правкой):
-- «главная»: сколько ждёт ответа в каждом источнике (Telegram, WhatsApp, LINE,
-  каждый почтовый ящик), кнопки ящиков, «🔴 Всё важное», «🗂 По темам»;
-- «список» ящика или темы: текстом, по группам важности (кто, сколько ждёт, тема),
-  под ним кнопки-номера сеткой, как цифровая клавиатура, чтобы открыть сообщение; «☑️ Выбрать» превращает
-  номера в чекбоксы «☐ / ☑», и выбранное можно разом прочитать или (письма) убрать
-  в корзину — корзина после экрана подтверждения;
-- «карточка»: от кого, когда, суть, текст, черновик; ✍️ ответить, 📝 черновиком,
-  👁 прочитано, ⬅️ назад;
-- ввод ответа и предпросмотр «Отправить / Переписать / Не отправлять»;
-- встречи: в карточке «Вариант N», «Согласиться», «Свой ответ», «Пропустить»; вариант
-  становится черновиком ответа (дальше обычный предпросмотр), для WhatsApp и LINE —
-  текст для копирования; «📅 Поставить в календарь» → экран подтверждения → событие;
-- «💸 Напоминание об оплате» (строка payment_reminder от Daily Tracker): черновик,
-  «Отправить» (→ обычный предпросмотр) / «Изменить» / «Не надо»;
-- в карточке ученика один раз на чат: «👩‍🎓 Это ученик …?» → Да / Нет / Выбрать (лист «Контакты»).
+Views (all in one message, switching by editing it):
+- "home": how many items wait for a reply in each source (Telegram, WhatsApp, LINE,
+  each mailbox), mailbox buttons, "🔴 All important", "🗂 By topic";
+- "list" of a mailbox or topic: as text, by importance group (who, how long waiting, topic),
+  below it number buttons in a grid like a keypad to open a message; "☑️ Select" turns
+  the numbers into checkboxes "☐ / ☑", and the selection can be read at once or (emails) moved
+  to the trash; the trash goes through a confirmation screen;
+- "card": from whom, when, summary, text, draft; ✍️ reply, 📝 with draft,
+  👁 read, ⬅️ back;
+- reply input and preview "Send / Rewrite / Don't send";
+- meetings: in the card "Option N", "Accept", "Own reply", "Skip"; an option
+  becomes a reply draft (then the usual preview), for WhatsApp and LINE it is
+  text to copy; "📅 Add to calendar" → confirmation screen → event;
+- "💸 Payment reminder" (a payment_reminder row from Daily Tracker): draft,
+  "Send" (→ the usual preview) / "Edit" / "Not needed";
+- in a student's card, once per chat: "👩‍🎓 Is this student …?" → Yes / No / Choose ("Contacts" sheet).
 
-Звук: новое входящее или повтор важного — старая панель удаляется и присылается новая
-(для важности 1–2 без звука). Нажатия кнопок и текст от Глеба — только правка панели.
+Sound: a new incoming message or a repeat of an important one deletes the old panel and sends a new one
+(silent for importance 1–2). Button presses and text from Gleb only edit the panel.
 """
 import asyncio
 import html
@@ -38,28 +38,24 @@ log = logging.getLogger("notifier.panel")
 PAGE = 8
 MAX_LEN = 4000
 OPEN_STATES = ("pending", "active", "digest")
-FILTERS = [("imp", "🔴 Всё важное"), ("pupils", "👩‍🎓 Ученики"), ("study", "🎓 Учёба"),
-           ("work", "💼 Работа"), ("personal", "🏠 Личное"), ("other", "📦 Прочее")]
-FILTER_CAT = {"pupils": "ученики", "study": "учёба", "work": "работа", "personal": "личное", "other": "прочее"}
-GROUPS = [("🔴", "Важные"), ("🟡", "Средние"), ("⚪", "Неважные")]  # 4–5, 3, 1–2
+FILTERS = [("imp", "🔴 All important"), ("pupils", "👩‍🎓 Students"), ("study", "🎓 Study"),
+           ("work", "💼 Work"), ("personal", "🏠 Personal"), ("other", "📦 Other")]
+FILTER_CAT = {"pupils": "students", "study": "study", "work": "work", "personal": "personal", "other": "other"}
+GROUPS = [("🔴", "Important"), ("🟡", "Medium"), ("⚪", "Unimportant")]  # 4–5, 3, 1–2
 SRC_ICON = {"telegram": "✈️", "whatsapp": "🟢", "line": "💚"}
 SRC_NAME = {"telegram": "Telegram", "whatsapp": "WhatsApp", "line": "LINE", "mailru": "Mail.ru", "icloud": "iCloud"}
 SRC_ORDER = {"telegram": 0, "whatsapp": 1, "line": 2}
-IMP_LABEL = ("🔴 <b>Важное</b>", "🟡 <b>Среднее</b>", "⚪ <b>Неважное</b>")
-GROUP_WORDS = (("важное", "важных", "важных"), ("среднее", "средних", "средних"),
-               ("неважное", "неважных", "неважных"))
-CLOSED = ("отвечено", "увидено", TRASHED := "в корзине")
-REFRESH_EVERY = 10 * 60  # «сколько ждёт» устаревает — тихо обновлять
+IMP_LABEL = ("🔴 <b>Important</b>", "🟡 <b>Medium</b>", "⚪ <b>Unimportant</b>")
+GROUP_WORDS = ("important", "medium", "unimportant")
+CLOSED = ("answered", "seen", TRASHED := "trashed")
+REFRESH_EVERY = 10 * 60  # "how long waiting" gets stale: refresh quietly
 
 e = html.escape
 
 
-def plural(n: int, one: str, few: str, many: str) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return one
-    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        return few
-    return many
+def plural(n: int, one: str, many: str | None = None) -> str:
+    """English plural: plural(1, "email") → "email", plural(2, "email") → "emails"."""
+    return one if n == 1 else (many or one + "s")
 
 
 def src_icon(source: str) -> str:
@@ -67,7 +63,7 @@ def src_icon(source: str) -> str:
 
 
 def src_name(source: str) -> str:
-    """gmail-main → «Gmail main», mailru → «Mail.ru»."""
+    """gmail-main → "Gmail main", mailru → "Mail.ru"."""
     if source in SRC_NAME:
         return SRC_NAME[source]
     if source.startswith("gmail-"):
@@ -93,26 +89,26 @@ def words(s: str, n: int = 6) -> str:
 def age(ts: int) -> str:
     d = max(0, db.now() - ts)
     if d < 3600:
-        return f"{max(1, d // 60)} мин"
+        return f"{max(1, d // 60)} min"
     if d < 48 * 3600:
-        return f"{d // 3600} ч"
-    return f"{d // 86400} дн"
+        return f"{d // 3600} h"
+    return f"{d // 86400} d"
 
 
 def counts_line(items) -> str:
     cnt = [0, 0, 0]
     for i in items:
         cnt[group_of(i.imp)] += 1
-    return " · ".join(f"{icon} {n} {plural(n, *GROUP_WORDS[g])}"
+    return " · ".join(f"{icon} {n} {GROUP_WORDS[g]}"
                       for g, (icon, n) in enumerate(zip(("🔴", "🟡", "⚪"), cnt)) if n)
 
 
-# Цвет кнопок (Bot API 9.4): у цветной кнопки сплошная заливка, она читается на любых обоях.
+# Button colors (Bot API 9.4): a colored button has a solid fill and is readable on any wallpaper.
 RED, BLUE, GREEN = "danger", "primary", "success"
 
 
 def grid(btns: list, per_row: int = 4) -> list[list]:
-    """Ровная сетка, как цифровая клавиатура: строки поровну (8 → 4+4, 7 → 4+3, 5 → 3+2)."""
+    """Even grid like a keypad: rows of equal size (8 → 4+4, 7 → 4+3, 5 → 3+2)."""
     if not btns:
         return []
     rows = -(-len(btns) // per_row)
@@ -127,22 +123,22 @@ def _btn(text, data, style=None):
     return b
 
 
-MEETING_KIND = {"lesson": "занятие", "interview": "собеседование", "personal": "встреча", "other": "встреча"}
-MEETING_ICON = {"свободно": "🟢", "конфликт": "🔴", "неясно": "⚪"}
+MEETING_KIND = {"lesson": "lesson", "interview": "interview", "personal": "meeting", "other": "meeting"}
+MEETING_ICON = {"free": "🟢", "conflict": "🔴", "unclear": "⚪"}
 
 
 def meeting_block(data: dict) -> str:
-    """Блок «📅 Встреча» в карточке: что предлагают, что занято, варианты, пояс."""
+    """The "📅 Meeting" block in the card: what is proposed, what is busy, options, time zone."""
     m, a = data.get("meeting") or {}, data.get("analysis") or {}
-    st = a.get("status") or "неясно"
-    lines = [f"📅 <b>Встреча</b> · {MEETING_KIND.get(m.get('kind'), 'встреча')} · {MEETING_ICON.get(st, '')} {st}",
-             f"Предлагают: {e(mtg.proposed_str(m))}"]
+    st = a.get("status") or "unclear"
+    lines = [f"📅 <b>Meeting</b> · {MEETING_KIND.get(m.get('kind'), 'meeting')} · {MEETING_ICON.get(st, '')} {st}",
+             f"Proposed: {e(mtg.proposed_str(m))}"]
     if a.get("conflict_text"):
-        lines.append(f"Занято: {e(a['conflict_text'])}")
+        lines.append(f"Busy: {e(a['conflict_text'])}")
     if a.get("tz_assumed"):
-        lines.append(f"Пояс: {e(a['tz_assumed'])} (уверенность: {e(a.get('tz_confidence') or '?')})")
+        lines.append(f"Time zone: {e(a['tz_assumed'])} (confidence: {e(a.get('tz_confidence') or '?')})")
     if a.get("options"):
-        lines.append("Варианты (Бангкок): " + "; ".join(e(mtg.option_str(o)) for o in a["options"]))
+        lines.append("Options (Bangkok): " + "; ".join(e(mtg.option_str(o)) for o in a["options"]))
     if a.get("note"):
         lines.append(f"<i>{e(a['note'])}</i>")
     return "\n".join(lines)
@@ -160,7 +156,7 @@ class Item:
         last = self.last
         cat = last.get("category")
         if not cat and last.get("lesson"):
-            cat = "ученики"
+            cat = "students"
         self.category = cat
         topic = last.get("topic")
         if not topic:
@@ -172,7 +168,7 @@ class Item:
 
     @property
     def short(self) -> str:
-        """Имя для маленькой кнопки: «Аня», «Kosin», «K PLUS»."""
+        """Name for a small button: "Anna", "Kosin", "K PLUS"."""
         name = self.name.split(" (")[0]
         if len(name) > 12:
             name = name.split()[0]
@@ -189,7 +185,7 @@ class Panel:
         self.st = {"msg_id": None, "view": "home", "scope": None, "page": 0, "item": None, "oid": None,
                    "flash": [], "retry": None, "can_send": False, "rendered_at": 0, **st}
         if self.st["view"] == "list" and not self.st.get("scope"):
-            self.st["view"] = "home"  # состояние от прошлой версии панели
+            self.st["view"] = "home"  # state from an older panel version
 
     def save(self) -> None:
         db.kv_set(self.conn, "panel", json.dumps(self.st, ensure_ascii=False))
@@ -200,7 +196,7 @@ class Panel:
     def go_home(self) -> None:
         self.st.update(view="home", scope=None, page=0, item=None, sel=None)
 
-    # ---------- данные ----------
+    # ---------- data ----------
     def items(self) -> list[Item]:
         out = []
         for n in self.conn.execute(
@@ -227,7 +223,7 @@ class Panel:
         if val == "imp":
             return [i for i in items if i.imp >= 4]
         if val == "other":
-            return [i for i in items if i.category in (None, "прочее")]
+            return [i for i in items if i.category in (None, "other")]
         return [i for i in items if i.category == FILTER_CAT.get(val)]
 
     def scope_title(self, scope: str) -> str:
@@ -246,7 +242,7 @@ class Panel:
         return sorted(by.items(), key=lambda kv: (SRC_ORDER.get(kv[0], 3),
                                                   -sum(1 for i in kv[1] if i.imp >= 4), kv[0]))
 
-    # ---------- отрисовка ----------
+    # ---------- rendering ----------
     def render(self) -> tuple[str, dict]:
         items = self.items()
         view = self.st["view"]
@@ -290,41 +286,41 @@ class Panel:
         else:
             text, kb = self._home(items)
         if self.alerts():
-            kb.append([_btn("✓ Понял, убрать предупреждение", "p:x", RED)])
+            kb.append([_btn("✓ Got it, remove the warning", "p:x", RED)])
         full = ("\n".join(top) + "\n\n" if top else "") + text
-        if len(full) > MAX_LEN:  # не должно случаться: тексты режутся заранее
+        if len(full) > MAX_LEN:  # should not happen: texts are cut in advance
             full = e(re.sub(r"<[^>]+>", "", html.unescape(full))[:MAX_LEN - 1]) + "…"
         return full, {"inline_keyboard": kb}
 
     def _waiting_line(self) -> str:
-        n = self.conn.execute("SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
-        return f"\n⏳ <i>Ещё оцениваются: {n}</i>" if n else ""
+        n = self.conn.execute("SELECT COUNT(*) FROM messages WHERE eval_status='pending'").fetchone()[0]
+        return f"\n⏳ <i>Still being evaluated: {n}</i>" if n else ""
 
     def _calendar_section(self) -> tuple[list[str], list]:
-        """Согласованные встречи, которые ещё не в календаре."""
+        """Agreed meetings that are not in the calendar yet."""
         lines, kb = [], []
         for p in pending.actionable(self.conn):
             who = short_name(p["who"])
             if p["action"] == "cancel":
                 orig = p.get("original") or {}
-                lines.append(f"🗑 {e(who)}: отмена урока {e(orig.get('date') or '')}. Убрать из календаря?")
-                kb.append([_btn(f"🗑 Убрать урок: {who}", f"p:mc:{p['id']}", RED)])
+                lines.append(f"🗑 {e(who)}: lesson cancelled {e(orig.get('date') or '')}. Remove from calendar?")
+                kb.append([_btn(f"🗑 Remove lesson: {who}", f"p:mc:{p['id']}", RED)])
                 continue
             slot = pending.slot_str(p["slot"]) if p.get("slot") else "?"
             if p["agreed_by"] == "them":
-                lines.append(f"📅 {e(who)}: подтвердил {e(slot)}. Поставить в календарь?")
+                lines.append(f"📅 {e(who)}: confirmed {e(slot)}. Add to calendar?")
             else:
-                lines.append(f"📅 {e(who)}: вы согласились на {e(slot)}. Поставить в календарь?")
-            kb.append([_btn(f"📅 Поставить в календарь: {who}", f"p:mc:{p['id']}", GREEN)])
+                lines.append(f"📅 {e(who)}: you agreed to {e(slot)}. Add to calendar?")
+            kb.append([_btn(f"📅 Add to calendar: {who}", f"p:mc:{p['id']}", GREEN)])
         return lines, kb
 
     def _pay_section(self) -> tuple[list[str], list]:
         lines, kb = [], []
         for r in exchange.reminders(self.conn):
             who = exchange.student_name(r["student_id"]) or r["who"] or r["id"]
-            lines.append(f"💸 {e(who)}: напомнить об оплате — {e(words(r['summary'] or '', 12))}"
-                         + ("" if r["draft"] is not None else " <i>(черновик готовится)</i>"))
-            kb.append([_btn(f"💸 Напоминание: {short_name(who)}", f"p:pv:{r['id']}", BLUE)])
+            lines.append(f"💸 {e(who)}: payment reminder — {e(words(r['summary'] or '', 12))}"
+                         + ("" if r["draft"] is not None else " <i>(draft is being prepared)</i>"))
+            kb.append([_btn(f"💸 Reminder: {short_name(who)}", f"p:pv:{r['id']}", BLUE)])
         return lines, kb
 
     def _home(self, items: list[Item]) -> tuple[str, list]:
@@ -333,11 +329,11 @@ class Panel:
         if pay_lines:
             cal_lines, cal_kb = cal_lines + pay_lines, cal_kb + pay_kb
         if not items:
-            text = "📥 <b>Входящие</b>\n\nВсё разобрано ✨ Новое появится здесь." + self._waiting_line()
+            text = "📥 <b>Inbox</b>\n\nEverything is sorted ✨ New messages will show up here." + self._waiting_line()
             if cal_lines:
                 text += "\n\n" + "\n".join(cal_lines)
-            return text, cal_kb + [[_btn("🔄 Обновить", "p:u")]]
-        lines = [f"📥 <b>Ждут ответа: {len(items)}</b>", counts_line(items), ""]
+            return text, cal_kb + [[_btn("🔄 Refresh", "p:u")]]
+        lines = [f"📥 <b>Waiting for reply: {len(items)}</b>", counts_line(items), ""]
         if cal_lines:
             lines = cal_lines + [""] + lines
         kb, row = list(cal_kb), []
@@ -351,17 +347,17 @@ class Panel:
                 row = []
         if row:
             kb.append(row)
-        lines.append("\nВыберите, что открыть 👇" + self._waiting_line())
+        lines.append("\nChoose what to open 👇" + self._waiting_line())
         imp = sum(1 for i in items if i.imp >= 4)
         extra = []
         if imp:
-            extra.append(_btn(f"🔴 Всё важное · {imp}", "p:f:imp", RED))
-        extra.append(_btn("🗂 По темам", "p:t", BLUE))
+            extra.append(_btn(f"🔴 All important · {imp}", "p:f:imp", RED))
+        extra.append(_btn("🗂 By topic", "p:t", BLUE))
         kb.append(extra)
         low = sum(1 for i in items if i.imp <= 2)
         if low:
-            kb.append([_btn(f"⚪ Прочитать всё неважное ({low})", "p:ra", GREEN)])
-        kb.append([_btn("🔄 Обновить", "p:u")])
+            kb.append([_btn(f"⚪ Read all unimportant ({low})", "p:ra", GREEN)])
+        kb.append([_btn("🔄 Refresh", "p:u")])
         return "\n".join(lines), kb
 
     def _topics(self, items: list[Item]) -> tuple[str, list]:
@@ -369,22 +365,22 @@ class Panel:
         for k, title in FILTERS[1:]:
             n = len(self.in_scope(items, f"f:{k}"))
             kb.append([_btn(f"{title} · {n}", f"p:f:{k}" if n else "p:noop", BLUE if n else None)])
-        kb.append([_btn("⬅️ На главную", "p:h")])
-        return "🗂 <b>По темам</b>\n\nТемы определяет Claude при оценке сообщения.", kb
+        kb.append([_btn("⬅️ Home", "p:h")])
+        return "🗂 <b>By topic</b>\n\nClaude picks the topic when it evaluates a message.", kb
 
     def _list(self, items: list[Item]) -> tuple[str, list]:
         scope = self.st["scope"]
         shown = self.in_scope(items, scope)
         pages = max(1, (len(shown) + PAGE - 1) // PAGE)
         page = self.st["page"] = min(max(0, self.st["page"]), pages - 1)
-        lines = [f"{self.scope_title(scope)} · ждут {len(shown)}"]
+        lines = [f"{self.scope_title(scope)} · waiting {len(shown)}"]
         if scope.startswith("src:") and (acc := self.replies.mail.get(scope[4:])):
             lines.append(f"<i>{e(acc.user)}</i>")
         kb = []
         sel = self._selection(shown)
         retry = self.st.get("retry")
         if retry and (o := self.replies.row(retry)) and o["status"] == "error":
-            kb.append([_btn("🔁 Отправить неудавшийся ответ ещё раз", f"p:or:{retry}", RED)])
+            kb.append([_btn("🔁 Send the failed reply again", f"p:or:{retry}", RED)])
         cross = not scope.startswith("src:")
         cur_group, nums = None, []
         for num, it in enumerate(shown[page * PAGE:(page + 1) * PAGE], start=page * PAGE + 1):
@@ -402,39 +398,39 @@ class Panel:
                 on = it.nid in sel
                 nums.append(_btn(f"{'☑' if on else '☐'} {num}", f"p:sx:{it.nid}", GREEN if on else None))
         if sel is None:
-            lines.append("\nНажмите номер, чтобы открыть 👇")
+            lines.append("\nTap a number to open 👇")
         else:
-            lines.append(f"\n☑️ <b>Выбор:</b> отметьте номера 👇 Выбрано: {len(sel)}")
+            lines.append(f"\n☑️ <b>Select:</b> tap numbers 👇 Selected: {len(sel)}")
         if pages > 1:
-            lines[-1] += f"  <i>(стр. {page + 1} из {pages})</i>"
+            lines[-1] += f"  <i>(page {page + 1} of {pages})</i>"
         kb += grid(nums)
         nav = []
         if page > 0:
-            nav.append(_btn("◀️ Назад", f"p:pg:{page - 1}"))
+            nav.append(_btn("◀️ Back", f"p:pg:{page - 1}"))
         if page < pages - 1:
-            nav.append(_btn("Дальше ▶️", f"p:pg:{page + 1}"))
+            nav.append(_btn("Next ▶️", f"p:pg:{page + 1}"))
         if nav:
             kb.append(nav)
         if sel is not None:
             page_ids = [it.nid for it in shown[page * PAGE:(page + 1) * PAGE]]
             all_on = bool(page_ids) and all(n in sel for n in page_ids)
-            kb.append([_btn("☐ Снять на странице" if all_on else "☑ Все на странице", "p:sa"),
-                       _btn("✖️ Отмена", "p:sc")])
+            kb.append([_btn("☐ Clear page" if all_on else "☑ All on page", "p:sa"),
+                       _btn("✖️ Cancel", "p:sc")])
             if sel:
-                row = [_btn(f"👁 Прочитать ({len(sel)})", "p:sr", GREEN)]
+                row = [_btn(f"👁 Read ({len(sel)})", "p:sr", GREEN)]
                 n_trash = len(self._trashable(shown, sel))
                 if n_trash:
-                    row.append(_btn(f"🗑 В корзину ({n_trash})", "p:st", RED))
+                    row.append(_btn(f"🗑 To trash ({n_trash})", "p:st", RED))
                 kb.append(row)
             return "\n".join(lines), kb
-        # прочитать или убрать несколько — через «Выбрать»; «всё неважное» осталось только на главной
-        kb.append([_btn("☑️ Выбрать", "p:sm", BLUE)])
-        kb.append([_btn("⬅️ На главную", "p:h"), _btn("🔄 Обновить", "p:u")])
+        # read or remove several via "Select"; "all unimportant" is only on the home view
+        kb.append([_btn("☑️ Select", "p:sm", BLUE)])
+        kb.append([_btn("⬅️ Home", "p:h"), _btn("🔄 Refresh", "p:u")])
         return "\n".join(lines), kb
 
-    # ---------- выбор нескольких ----------
+    # ---------- multi-select ----------
     def _selection(self, shown: list[Item]) -> list[int] | None:
-        """Выбранные строки (None — режим выбора выключен). Пропавшие из списка выкидываются."""
+        """Selected rows (None: select mode is off). Rows gone from the list are dropped."""
         sel = self.st.get("sel")
         if sel is None:
             return None
@@ -452,19 +448,19 @@ class Panel:
             self.st["view"] = "list"
             return self._list(items)
         n = sum(len([m for m in i.msgs if m["status"] not in CLOSED]) for i in its)
-        lines = [f"🗑 <b>Переместить в корзину: {n} {plural(n, 'письмо', 'письма', 'писем')}?</b>", ""]
+        lines = [f"🗑 <b>Move to trash: {n} {plural(n, 'email')}?</b>", ""]
         for i in its[:15]:
-            subj = (db.loads(i.last.get("meta"), {}) or {}).get("subject") or "(без темы)"
+            subj = (db.loads(i.last.get("meta"), {}) or {}).get("subject") or "(no subject)"
             lines.append(f"✉️ {e(src_name(i.src))} · <b>{e(i.name)}</b> — {e(words(subj, 8))}")
         if len(its) > 15:
-            lines.append(f"…и ещё {len(its) - 15}")
+            lines.append(f"…and {len(its) - 15} more")
         skipped = len(self.st.get("sel") or []) - len(its)
         if skipped:
-            lines.append(f"\n<i>Сообщения из мессенджеров ({skipped}) в корзину не идут: их можно только прочитать.</i>")
-        lines += ["", "<i>Навсегда ничего не удаляется: письма можно вернуть из «Корзины» ящика "
-                      "(Gmail хранит её 30 дней).</i>"]
-        return "\n".join(lines), [[_btn(f"🗑 Да, в корзину ({n})", "p:sty", RED)],
-                                   [_btn("⬅️ Назад к выбору", "p:sb")]]
+            lines.append(f"\n<i>Messenger messages ({skipped}) can't go to the trash: they can only be marked read.</i>")
+        lines += ["", "<i>Nothing is deleted forever: the emails can be restored from the mailbox Trash "
+                      "(Gmail keeps it for 30 days).</i>"]
+        return "\n".join(lines), [[_btn(f"🗑 Yes, move to trash ({n})", "p:sty", RED)],
+                                   [_btn("⬅️ Back to selection", "p:sb")]]
 
     async def _trash_selected(self) -> str:
         shown = self.in_scope(self.items(), self.st.get("scope"))
@@ -473,72 +469,75 @@ class Panel:
         for it in its:
             self.st["flash"] = []
             res = await self._trash(it.nid)
-            if res == "Перемещено в корзину":
+            if res == "Moved to trash":
                 ok += 1
             else:
                 errs.append(f"❌ {it.name}: " + ("; ".join(self.st.get("flash") or []) or res))
-        self.st["flash"] = ([f"🗑 В корзине: {ok} из {len(its)}"] + errs)[-4:]
+        self.st["flash"] = ([f"🗑 In trash: {ok} of {len(its)}"] + errs)[-4:]
         self.st.update(view="list", sel=None)
-        return "Готово" if not errs else "Не всё получилось"
+        return "Done" if not errs else "Not everything worked"
 
     def _detail(self, it: Item) -> tuple[str, list]:
         last = it.last
         meta = db.loads(last.get("meta"), {}) or {}
         when = datetime.fromtimestamp(last["ts"])
-        day = "сегодня" if when.date() == datetime.now().date() else when.strftime("%d.%m")
-        cat = f" · <i>{e(it.category)}</i>" if it.category and it.category != "прочее" else ""
+        day = "today" if when.date() == datetime.now().date() else when.strftime("%d.%m")
+        cat = f" · <i>{e(it.category)}</i>" if it.category and it.category != "other" else ""
         lines = [f"{IMP_LABEL[group_of(it.imp)]} · {src_icon(it.src)} {e(src_name(it.src))}{cat}", "",
                  f"👤 <b>{e(last['sender'])}</b>",
-                 f"🕐 {day} в {when:%H:%M} · ждёт {age(it.first_ts)}"]
+                 f"🕐 {day} at {when:%H:%M} · waiting {age(it.first_ts)}"]
         if meta.get("subject"):
-            lines.append(f"📨 <b>Тема письма:</b> {e(meta['subject'])}")
+            lines.append(f"📨 <b>Subject:</b> {e(meta['subject'])}")
         first_text = (it.msgs[0]["text"] or "").strip()
         if last.get("summary") and last["summary"].strip() not in first_text:
             lines += ["", f"💡 <i>{e(last['summary'])}</i>"]
         if it.meeting:
             lines += ["", meeting_block(it.meeting)]
         elif last.get("lesson"):
-            lines.append(f"📅 <b>Занятие:</b> {e(lesson_str(last['lesson']))}")
+            lines.append(f"📅 <b>Lesson:</b> {e(lesson_str(last['lesson']))}")
         body = []
         for m in it.msgs:
             t = (m["text"] or "").strip()
             if m.get("media_text"):
                 t = (t + "\n" if t else "") + m["media_text"]
-            if meta.get("subject") and t.startswith(f"Тема: {meta['subject']}"):
-                t = t[len(f"Тема: {meta['subject']}"):].strip()
+            # the collector puts "Subject: …" first; older stored rows still have the Russian prefix
+            for pre in (f"Subject: {meta.get('subject')}", f"Тема: {meta.get('subject')}"):  # matches old stored text
+                if meta.get("subject") and t.startswith(pre):
+                    t = t[len(pre):].strip()
+                    break
             body.append(t if len(it.msgs) == 1 else f"[{datetime.fromtimestamp(m['ts']):%H:%M}] {t}")
         draft = (last.get("draft") or "").strip()
-        draft_part = f"\n\n📝 <b>Черновик ответа:</b>\n<blockquote>{e(draft[:1200])}</blockquote>" if draft else ""
+        draft_part = f"\n\n📝 <b>Draft reply:</b>\n<blockquote>{e(draft[:1200])}</blockquote>" if draft else ""
         head = "\n".join(lines)
         room = MAX_LEN - 300 - len(head) - len(draft_part)
-        text = "\n".join(body).strip() or "(без текста)"
+        text = "\n".join(body).strip() or "(no text)"
         if len(e(text)) > room:
-            text = text[:max(200, room * 2 // 3)] + "\n…(дальше обрезано)"
+            text = text[:max(200, room * 2 // 3)] + "\n…(cut off here)"
         quote = "blockquote expandable" if len(text) > 600 else "blockquote"
-        full = f"{head}\n\n💬 <b>Сообщение:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
+        full = f"{head}\n\n💬 <b>Message:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
         q_line, q_kb = self._contact_question(it)
         if q_line:
             lines += ["", q_line]
             head = "\n".join(lines)
             room = MAX_LEN - 300 - len(head) - len(draft_part)
-            full = f"{head}\n\n💬 <b>Сообщение:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
+            full = f"{head}\n\n💬 <b>Message:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
         kb = self._calendar_rows_for(it) + q_kb
         mb = self._meeting_buttons(it)
         if mb is not None:
             kb += mb
         elif self.replies.replyable(it.nid):
-            row = [_btn("✍️ Ответить", f"p:a:{it.nid}", GREEN)]
+            row = [_btn("✍️ Reply", f"p:a:{it.nid}", GREEN)]
             if draft:
-                row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}", BLUE))
+                row.append(_btn("📝 Reply with draft", f"p:d:{it.nid}", BLUE))
             kb.append(row)
-        row = [_btn("👁 Прочитано, убрать", f"p:r:{it.nid}", BLUE)]
+        row = [_btn("👁 Read, remove", f"p:r:{it.nid}", BLUE)]
         if self.replies.can_trash(it.last):
-            row.append(_btn("🗑 В корзину", f"p:del:{it.nid}", RED))
+            row.append(_btn("🗑 To trash", f"p:del:{it.nid}", RED))
         kb.append(row)
-        kb.append([_btn("⬅️ К списку" if self.st.get("scope") else "⬅️ На главную", "p:b")])
+        kb.append([_btn("⬅️ To list" if self.st.get("scope") else "⬅️ Home", "p:b")])
         return full, kb
 
-    # ---------- встречи ----------
+    # ---------- meetings ----------
     def _pending_of(self, it: Item) -> list[dict]:
         ids = [m["id"] for m in it.msgs]
         q = ",".join("?" * len(ids))
@@ -549,14 +548,14 @@ class Panel:
         rows = []
         for p in self._pending_of(it):
             if p["status"] == pending.AGREED:
-                label = "🗑 Убрать урок из календаря" if p["action"] == "cancel" else "📅 Поставить в календарь"
+                label = "🗑 Remove lesson from calendar" if p["action"] == "cancel" else "📅 Add to calendar"
                 rows.append([_btn(label, f"p:mc:{p['id']}", RED if p["action"] == "cancel" else GREEN)])
             elif p["status"] == pending.SCHEDULED:
-                rows.append([_btn("📅 Уже в календаре", "p:noop")])
+                rows.append([_btn("📅 Already in calendar", "p:noop")])
         return rows
 
     def _meeting_buttons(self, it: Item) -> list | None:
-        """Кнопки встречи в карточке. None — встречи нет, пропущена или уже обработана."""
+        """Meeting buttons in the card. None: no meeting, skipped or already handled."""
         d = it.meeting
         if not d or d.get("skipped") or self._pending_of(it):
             return None
@@ -565,23 +564,23 @@ class Panel:
         rows = []
         if m.get("action") == "cancel":
             if m.get("kind") == "lesson":
-                rows.append([_btn("🗑 Убрать урок из календаря", f"p:mx:{nid}", RED)])
+                rows.append([_btn("🗑 Remove lesson from calendar", f"p:mx:{nid}", RED)])
         else:
-            opts = [_btn(f"Вариант {i} · {mtg.option_str(o).split('–')[0]}", f"p:mo:{nid}.{i}", BLUE)
+            opts = [_btn(f"Option {i} · {mtg.option_str(o).split('–')[0]}", f"p:mo:{nid}.{i}", BLUE)
                     for i, o in enumerate(a.get("options") or [], 1)]
             rows += [opts[i:i + 2] for i in range(0, len(opts), 2)]
             if a.get("verdict") == "free" and a.get("accept_reply_text"):
-                rows.append([_btn("✅ Согласиться", f"p:ma:{nid}", GREEN)])
+                rows.append([_btn("✅ Accept", f"p:ma:{nid}", GREEN)])
         last = []
         if self.replies.replyable(nid):
-            last.append(_btn("✍️ Свой ответ", f"p:a:{nid}", BLUE))
-        last.append(_btn("⏭ Пропустить", f"p:mk:{nid}"))
+            last.append(_btn("✍️ Own reply", f"p:a:{nid}", BLUE))
+        last.append(_btn("⏭ Skip", f"p:mk:{nid}"))
         rows.append(last)
         return rows
 
     @staticmethod
     def wa_link(target, text: str) -> str | None:
-        """https://wa.me/<номер>?text=… — номер из jid (…@s.whatsapp.net) или из «(+7…)» в имени."""
+        """https://wa.me/<number>?text=…: the number from the jid (…@s.whatsapp.net) or from "(+7…)" in the name."""
         meta = db.loads(target["meta"], {}) or {}
         jid = meta.get("jid") or ""
         num = jid.split("@")[0] if jid.endswith("@s.whatsapp.net") else ""
@@ -591,23 +590,23 @@ class Panel:
         return f"https://wa.me/{num}?text={quote(text)}" if num else None
 
     async def _meeting_reply(self, nid: int, choice: int) -> str:
-        """choice 0 — «Согласиться», N — «Вариант N». Черновик ответа или текст для копирования."""
+        """choice 0: "Accept", N: "Option N". A reply draft or text to copy."""
         it = next((i for i in self.items() if i.nid == nid), None)
         if it is None or not it.meeting:
-            return "Уже не актуально"
+            return "No longer relevant"
         m, a = it.meeting.get("meeting") or {}, it.meeting.get("analysis") or {}
         target = self.replies.target_of_notif(nid)
         if target is None:
-            return "Сообщение не найдено"
+            return "Message not found"
         opts = [{"start": o["start"], "end": o["end"]} for o in a.get("options") or []]
         if choice == 0:
             text, slot = a.get("accept_reply_text"), pending.proposed_slot(m, a)
             if not text or not slot:
-                return "Нет точного времени для согласия"
+                return "No exact time to accept"
             slots, status = [slot], pending.AGREED
         else:
             if not 1 <= choice <= len(opts):
-                return "Варианта уже нет"
+                return "This option is gone"
             text = a["options"][choice - 1].get("reply_text") or ""
             slots = [opts[choice - 1]] + [o for i, o in enumerate(opts, 1) if i != choice]
             status = pending.PROPOSED
@@ -622,7 +621,7 @@ class Panel:
             return ""
         why = self.replies.block(target)
         if why:
-            return f"Нельзя ответить: {why}"
+            return f"Can't reply: {why}"
         self.replies.cancel_if_empty(self.st.get("oid"))
         oid = self.replies.new_draft(target)
         self.replies.set_text(oid, text)
@@ -639,7 +638,7 @@ class Panel:
                               outbox_id=outbox_id)
 
     def _after_confirm(self, oid: int) -> bool:
-        """«Отправить» нажато: если это ответ на встречу — записать ожидающую встречу."""
+        """"Send" pressed: if this is a meeting reply, record a pending meeting."""
         raw = db.kv_get(self.conn, f"meet_oid:{oid}")
         if not raw:
             return False
@@ -652,14 +651,14 @@ class Panel:
             return False
         self._create_pending(target, it, plan_, outbox_id=oid)
         if plan_["status"] == pending.AGREED:
-            self.flash("📅 Согласие отправляется. Можно поставить в календарь 👇")
+            self.flash("📅 Acceptance is being sent. You can add it to the calendar 👇")
             return True
         return False
 
     async def _calendar_view(self, pid: int) -> str:
         p = pending.get(self.conn, pid)
         if not p or p["status"] not in (pending.AGREED,):
-            return "Уже не актуально"
+            return "No longer relevant"
         try:
             pl = await asyncio.to_thread(pending.plan, p)
         except Exception as ex:
@@ -670,84 +669,84 @@ class Panel:
     def _cal(self) -> tuple[str, list]:
         c = self.st.get("cal") or {}
         pl, pid = c.get("plan") or {}, c.get("pid")
-        back = [_btn("⬅️ Назад", "p:b"), _btn("✖️ Не ставить", f"p:mcn:{pid}")]
+        back = [_btn("⬅️ Back", "p:b"), _btn("✖️ Don't add", f"p:mcn:{pid}")]
         if pl.get("error"):
-            return f"📅 <b>Календарь</b>\n\n❌ {e(pl['error'])}", [back]
+            return f"📅 <b>Calendar</b>\n\n❌ {e(pl['error'])}", [back]
         op = pl.get("op")
-        lines = ["📅 <b>" + {"create": "Создать событие", "move": "Перенести урок",
-                               "delete": "Удалить урок из календаря"}[op] + "</b>", "",
-                 f"Название: <b>{e(pl['title'])}</b>"]
+        lines = ["📅 <b>" + {"create": "Create event", "move": "Move lesson",
+                               "delete": "Delete lesson from calendar"}[op] + "</b>", "",
+                 f"Title: <b>{e(pl['title'])}</b>"]
         if op == "move":
-            lines.append(f"Было: {e(pl['from'])}")
-            lines.append(f"Станет: {e(pending.slot_str(pl))} (Бангкок)")
+            lines.append(f"Was: {e(pl['from'])}")
+            lines.append(f"Will be: {e(pending.slot_str(pl))} (Bangkok)")
         elif op == "delete":
-            lines.append(f"Когда: {e(pl['from'])} (Бангкок)")
+            lines.append(f"When: {e(pl['from'])} (Bangkok)")
         else:
-            lines.append(f"Когда: {e(pending.slot_str(pl))} (Бангкок)")
-            lines.append("Цвет: зелёный, как у уроков" if pl.get("lesson")
-                         else "Цвет: не зелёный · напоминание за 30 минут · без гостей")
-        lines.append("Календарь: основной")
+            lines.append(f"When: {e(pending.slot_str(pl))} (Bangkok)")
+            lines.append("Color: green, like lessons" if pl.get("lesson")
+                         else "Color: not green · reminder 30 minutes before · no guests")
+        lines.append("Calendar: primary")
         if pl.get("conflicts"):
-            lines += ["", "⚠️ <b>Время занято:</b> " + e("; ".join(pl["conflicts"])),
-                      "Ставить не буду: сначала договоритесь о другом времени."]
+            lines += ["", "⚠️ <b>Time is busy:</b> " + e("; ".join(pl["conflicts"])),
+                      "I won't add it: agree on another time first."]
             return "\n".join(lines), [back]
-        lines += ["", "Ничего не меняется, пока вы не нажмёте кнопку ниже."]
-        label = {"create": "✅ Создать", "move": "✅ Перенести", "delete": "🗑 Да, удалить"}[op]
+        lines += ["", "Nothing changes until you press the button below."]
+        label = {"create": "✅ Create", "move": "✅ Move", "delete": "🗑 Yes, delete"}[op]
         return "\n".join(lines), [[_btn(label, f"p:mcy:{pid}", RED if op == "delete" else GREEN)], back]
 
     def _copy(self) -> tuple[str, list]:
         c = self.st.get("copy") or {}
         where = src_name(c.get("source") or "")
-        lines = [f"📋 <b>Ответ для {e(c.get('who') or '')} ({e(where)})</b>",
-                 f"Отсюда в {e(where)} ничего не отправляется: скопируйте текст (нажмите на него) и отправьте сами.",
+        lines = [f"📋 <b>Reply for {e(c.get('who') or '')} ({e(where)})</b>",
+                 f"Nothing is sent to {e(where)} from here: copy the text (tap it) and send it yourself.",
                  "", f"<pre>{e(c.get('text') or '')}</pre>"]
         if c.get("link"):
-            lines += ["", f'<a href="{e(c["link"])}">🟢 Открыть чат WhatsApp с этим текстом</a>']
+            lines += ["", f'<a href="{e(c["link"])}">🟢 Open WhatsApp chat with this text</a>']
         kb = []
         if c.get("ex"):
-            kb.append([_btn("✅ Отправил сам", f"p:pd:{c['ex']}", GREEN), _btn("🚫 Не надо", f"p:pn:{c['ex']}", RED)])
+            kb.append([_btn("✅ Sent it myself", f"p:pd:{c['ex']}", GREEN), _btn("🚫 Not needed", f"p:pn:{c['ex']}", RED)])
         p = pending.get(self.conn, c["pid"]) if c.get("pid") else None
         if p and p["status"] == pending.AGREED:
-            kb.append([_btn("📅 Поставить в календарь", f"p:mc:{p['id']}", GREEN)])
-        kb.append([_btn("⬅️ Назад", "p:b")])
+            kb.append([_btn("📅 Add to calendar", f"p:mc:{p['id']}", GREEN)])
+        kb.append([_btn("⬅️ Back", "p:b")])
         return "\n".join(lines), kb
 
-    # ---------- напоминание об оплате (Daily Tracker) ----------
+    # ---------- payment reminder (Daily Tracker) ----------
     def _pay(self) -> tuple[str, list]:
         r = exchange.get(self.conn, self.st.get("ex") or "")
-        back = [_btn("⬅️ На главную", "p:h")]
+        back = [_btn("⬅️ Home", "p:h")]
         if not r or r["status"] != exchange.TAKEN:
-            return "💸 Уже не актуально.", [back]
+            return "💸 No longer relevant.", [back]
         name = exchange.student_name(r["student_id"]) or r["who"] or "?"
         target = exchange.reminder_chat(self.conn, r["student_id"])
-        lines = [f"💸 <b>Напоминание об оплате: {e(name)}</b>",
-                 f"От учёта (Daily Tracker): {e(r['summary'] or '')}"]
+        lines = [f"💸 <b>Reminder: {e(name)}</b>",
+                 f"From the tracker (Daily Tracker): {e(r['summary'] or '')}"]
         if target is not None:
-            lines.append(f"Куда: {e(target['sender'])} · {e(src_name(target['source']))}")
+            lines.append(f"To: {e(target['sender'])} · {e(src_name(target['source']))}")
         else:
-            lines.append("⚠️ Чат с учеником не найден в «Контактах» — текст можно только скопировать.")
+            lines.append("⚠️ The student's chat is not in \"Contacts\": the text can only be copied.")
         if r.get("result"):
             lines.append(f"<i>{e(r['result'])}</i>")
         if r["draft"] is None:
-            lines += ["", "⏳ Черновик готовится, панель обновится сама."]
-            return "\n".join(lines), [[_btn("🚫 Не надо", f"p:pn:{r['id']}", RED)], back]
-        lines += ["", "📝 <b>Черновик:</b>", f"<blockquote>{e(r['draft'][:1500])}</blockquote>"]
-        return "\n".join(lines), [[_btn("✅ Отправить", f"p:ps:{r['id']}", GREEN),
-                                    _btn("✏️ Изменить", f"p:pe:{r['id']}", BLUE),
-                                    _btn("🚫 Не надо", f"p:pn:{r['id']}", RED)], back]
+            lines += ["", "⏳ The draft is being prepared, the panel will update itself."]
+            return "\n".join(lines), [[_btn("🚫 Not needed", f"p:pn:{r['id']}", RED)], back]
+        lines += ["", "📝 <b>Draft:</b>", f"<blockquote>{e(r['draft'][:1500])}</blockquote>"]
+        return "\n".join(lines), [[_btn("✅ Send", f"p:ps:{r['id']}", GREEN),
+                                    _btn("✏️ Edit", f"p:pe:{r['id']}", BLUE),
+                                    _btn("🚫 Not needed", f"p:pn:{r['id']}", RED)], back]
 
     def _pay_edit(self) -> tuple[str, list]:
         r = exchange.get(self.conn, self.st.get("ex") or "")
-        lines = ["✏️ <b>Напоминание об оплате</b>"]
+        lines = ["✏️ <b>Payment reminder</b>"]
         if r and r["draft"]:
-            lines.append(f"Сейчас:\n<blockquote>{e(r['draft'][:1500])}</blockquote>")
-        lines += ["", "Напишите новый текст <b>обычным сообщением</b> сюда. Ничего не уйдёт без «Отправить»."]
-        return "\n".join(lines), [[_btn("⬅️ Назад", f"p:pv:{self.st.get('ex')}")]]
+            lines.append(f"Now:\n<blockquote>{e(r['draft'][:1500])}</blockquote>")
+        lines += ["", "Write the new text here <b>as a normal message</b>. Nothing is sent without \"Send\"."]
+        return "\n".join(lines), [[_btn("⬅️ Back", f"p:pv:{self.st.get('ex')}")]]
 
     async def _pay_send(self, ex_id: str) -> str:
         r = exchange.get(self.conn, ex_id)
         if not r or r["status"] != exchange.TAKEN or not r["draft"]:
-            return "Уже не актуально"
+            return "No longer relevant"
         target = exchange.reminder_chat(self.conn, r["student_id"])
         if target is None or target["source"] in outbox.NO_SEND_SOURCES or self.replies.block(target):
             link = self.wa_link(target, r["draft"]) if target is not None and target["source"] == "whatsapp" else None
@@ -766,7 +765,7 @@ class Panel:
         await self._to_preview(oid)
         return ""
 
-    # ---------- «Это ученик?» (лист «Контакты») ----------
+    # ---------- "Is this a student?" ("Contacts" sheet) ----------
     def _students(self) -> list[dict]:
         try:
             return gcal.students()
@@ -775,7 +774,7 @@ class Panel:
 
     def _contact_question(self, it: Item) -> tuple[str, list]:
         last = it.last
-        if not last.get("chat_key") or last.get("kind") not in (None, "личное", "письмо"):
+        if not last.get("chat_key") or last.get("kind") not in (None, "personal", "email"):
             return "", []
         c = exchange.contact(self.conn, last["chat_key"])
         if c:
@@ -784,89 +783,89 @@ class Panel:
                 return f"👩‍🎓 {e(c['role'].capitalize())}: {e(name)} ({e(c['student_id'])})", []
             return "", []
         m, a = (it.meeting or {}).get("meeting") or {}, (it.meeting or {}).get("analysis") or {}
-        if it.category != "ученики" and m.get("kind") != "lesson":
+        if it.category != "students" and m.get("kind") != "lesson":
             return "", []
         guess = exchange.guess_student(last.get("sender") or "", a.get("student_id"), m.get("student"),
                                        self._students())
         nid = it.nid
         if guess:
-            return (f"👩‍🎓 Это ученик <b>{e(guess['name'])}</b> ({e(guess['id'])})?",
-                    [[_btn("✅ Да", f"p:cy:{nid}", GREEN), _btn("❌ Нет", f"p:cn:{nid}", RED),
-                      _btn("📋 Выбрать", f"p:cp:{nid}", BLUE)]])
-        return ("👩‍🎓 Это ученик или родитель? Выберите, чтобы бот запомнил этот чат.",
-                [[_btn("📋 Выбрать", f"p:cp:{nid}", BLUE), _btn("❌ Не ученик", f"p:cn:{nid}", RED)]])
+            return (f"👩‍🎓 Is this student <b>{e(guess['name'])}</b> ({e(guess['id'])})?",
+                    [[_btn("✅ Yes", f"p:cy:{nid}", GREEN), _btn("❌ No", f"p:cn:{nid}", RED),
+                      _btn("📋 Choose", f"p:cp:{nid}", BLUE)]])
+        return ("👩‍🎓 Is this a student or a parent? Choose so the bot remembers this chat.",
+                [[_btn("📋 Choose", f"p:cp:{nid}", BLUE), _btn("❌ Not a student", f"p:cn:{nid}", RED)]])
 
     def _save_contact(self, nid: int, student_id: str | None, role: str) -> str:
         it = next((i for i in self.items() if i.nid == nid), None)
         if it is None:
-            return "Уже не актуально"
+            return "No longer relevant"
         exchange.save_contact(self.conn, chat_key=it.last["chat_key"], source=it.src,
                               name=short_name(it.last.get("sender") or ""), student_id=student_id, role=role)
         name = exchange.student_name(student_id) if student_id else None
-        self.flash(f"👩‍🎓 Запомнил: {it.name} — {role}" + (f" ({name})" if name else ""))
+        self.flash(f"👩‍🎓 Saved: {it.name} — {role}" + (f" ({name})" if name else ""))
         self.st.update(view="detail", item=nid, pick=None)
-        return "Запомнил"
+        return "Saved"
 
     def _pick(self) -> tuple[str, list]:
         nid = (self.st.get("pick") or {}).get("nid")
         sts = self._students()
         if not sts:
-            return "📋 Таблица Students не читается, попробуйте позже.", [[_btn("⬅️ Назад", f"p:i:{nid}")]]
+            return "📋 Can't read the Students sheet, try again later.", [[_btn("⬅️ Back", f"p:i:{nid}")]]
         btns = [_btn(f"{s['name']} · {s['id']}"[:40], f"p:cs:{nid}.{i}") for i, s in enumerate(sts)]
         kb = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-        kb.append([_btn("❌ Не ученик", f"p:cn:{nid}", RED), _btn("⬅️ Назад", f"p:i:{nid}")])
-        return "📋 <b>Чей это чат?</b> Выберите ученика:", kb
+        kb.append([_btn("❌ Not a student", f"p:cn:{nid}", RED), _btn("⬅️ Back", f"p:i:{nid}")])
+        return "📋 <b>Whose chat is this?</b> Choose the student:", kb
 
     def _role(self) -> tuple[str, list]:
         pk = self.st.get("pick") or {}
         name = exchange.student_name(pk.get("sid")) or pk.get("sid")
         nid = pk.get("nid")
-        return (f"👩‍🎓 <b>{e(name)}</b>: кто пишет?",
-                [[_btn("Ученик", f"p:cr:{nid}.u", GREEN), _btn("Родитель", f"p:cr:{nid}.p", BLUE)],
-                 [_btn("⬅️ Назад", f"p:cp:{nid}")]])
+        return (f"👩‍🎓 <b>{e(name)}</b>: who is writing?",
+                [[_btn("Student", f"p:cr:{nid}.u", GREEN), _btn("Parent", f"p:cr:{nid}.p", BLUE)],
+                 [_btn("⬅️ Back", f"p:cp:{nid}")]])
 
     def _trash_confirm(self, it: Item) -> tuple[str, list]:
         mails = [m for m in it.msgs if m["status"] not in CLOSED]
         n = len(mails)
-        lines = [f"🗑 <b>Переместить {'письмо' if n == 1 else f'{n} {plural(n, "письмо", "письма", "писем")}'} в корзину?</b>",
-                 "", f"👤 {e(it.last['sender'])}", f"✉️ Ящик: {e(src_name(it.src))}"]
+        lines = [f"🗑 <b>Move {'the email' if n == 1 else f'{n} {plural(n, "email")}'} to trash?</b>",
+                 "", f"👤 {e(it.last['sender'])}", f"✉️ Mailbox: {e(src_name(it.src))}"]
         for m in mails[:5]:
-            subj = (db.loads(m.get("meta"), {}) or {}).get("subject") or "(без темы)"
+            subj = (db.loads(m.get("meta"), {}) or {}).get("subject") or "(no subject)"
             lines.append(f"📨 {e(subj)}")
-        lines += ["", "<i>Навсегда ничего не удаляется: письмо можно вернуть из «Корзины» ящика "
-                      "(Gmail хранит её 30 дней).</i>"]
-        return "\n".join(lines), [[_btn("🗑 Да, в корзину", f"p:delok:{it.nid}", RED)],
-                                  [_btn("⬅️ Отмена", f"p:i:{it.nid}")]]
+        lines += ["", "<i>Nothing is deleted forever: the email can be restored from the mailbox Trash "
+                      "(Gmail keeps it for 30 days).</i>"]
+        return "\n".join(lines), [[_btn("🗑 Yes, move to trash", f"p:delok:{it.nid}", RED)],
+                                  [_btn("⬅️ Cancel", f"p:i:{it.nid}")]]
 
     def _reply_prompt(self) -> tuple[str, list]:
         o = self.replies.row(self.st["oid"])
         t = self.conn.execute("SELECT * FROM messages WHERE id=?", (o["target_id"],)).fetchone()
-        where = "в Telegram" if o["source"] == "telegram" else f"письмом с ящика {src_name(o['source'])}"
-        lines = [f"✍️ <b>Отвечаем: {e(short_name(t['sender']) if t else o['target_id'])}</b>", f"<i>{e(where)}</i>"]
+        where = "in Telegram" if o["source"] == "telegram" else f"by email from {src_name(o['source'])}"
+        lines = [f"✍️ <b>Replying to: {e(short_name(t['sender']) if t else o['target_id'])}</b>", f"<i>{e(where)}</i>"]
         if t and (t["topic"] or t["summary"]):
-            lines.append(f"На сообщение: {e(t['topic'] or t['summary'])}")
+            lines.append(f"To the message: {e(t['topic'] or t['summary'])}")
         if o["text"]:
-            lines.append(f"\nСейчас написано:\n<blockquote>{e(o['text'][:1500])}</blockquote>")
-        lines += ["", "Напишите ответ <b>обычным сообщением</b> прямо сюда, в этот чат.",
-                  "Перед отправкой я покажу, как он будет выглядеть. Без вашего «Отправить» ничего не уйдёт."]
-        return "\n".join(lines), [[_btn("📝 Взять черновик", f"p:od:{o['id']}", BLUE)],
-                                  [_btn("⬅️ Не отвечать", f"p:oc:{o['id']}")]]
+            lines.append(f"\nCurrent text:\n<blockquote>{e(o['text'][:1500])}</blockquote>")
+        lines += ["", "Write the reply <b>as a normal message</b> right here, in this chat.",
+                  "Before sending I'll show how it will look. Nothing is sent without your \"Send\"."]
+        return "\n".join(lines), [[_btn("📝 Use draft", f"p:od:{o['id']}", BLUE)],
+                                  [_btn("⬅️ Don't reply", f"p:oc:{o['id']}")]]
 
     def _preview(self) -> tuple[str, list]:
         o = self.replies.row(self.st["oid"])
         head, _, body = (o["preview"] or "").partition("───────────\n")
-        head_lines = [l for l in head.strip().splitlines() if not l.startswith("👁 Предпросмотр")]
-        text = "👀 <b>Так уйдёт ответ, проверьте:</b>\n\n" + "\n".join(e(l) for l in head_lines) \
+        head_lines = [l for l in head.strip().splitlines() if not l.startswith("👁 Reply preview")]
+        text = "👀 <b>This is how the reply will go, please check:</b>\n\n" + "\n".join(e(l) for l in head_lines) \
             + f"\n\n<blockquote>{e(body)}</blockquote>"
         kb = []
         if self.st.get("can_send"):
-            kb.append([_btn("✅ Отправить", f"p:os:{o['id']}", GREEN)])
-        kb.append([_btn("✏️ Переписать", f"p:oe:{o['id']}", BLUE), _btn("✖️ Не отправлять", f"p:oc:{o['id']}", RED)])
+            kb.append([_btn("✅ Send", f"p:os:{o['id']}", GREEN)])
+        kb.append([_btn("✏️ Rewrite", f"p:oe:{o['id']}", BLUE), _btn("✖️ Don't send", f"p:oc:{o['id']}", RED)])
         return text, kb
 
     # ---------- Bot API ----------
     async def show(self) -> None:
-        """Правка панели на месте (без звука). Если править нечего — новая панель без звука."""
+        """Edit the panel in place (silent). If there is nothing to edit, send a new silent panel."""
         text, kb = self.render()
         mid = self.st.get("msg_id")
         if mid:
@@ -881,11 +880,11 @@ class Panel:
                     self.st["rendered_at"] = db.now()
                     self.save()
                     return
-                log.warning("Панель не отредактировалась (%s), присылаю заново", err)
+                log.warning("Panel edit failed (%s), sending a new one", err)
         await self._post(text, kb, sound=False)
 
     async def repost(self, sound: bool) -> None:
-        """Удалить старую панель и прислать новую: так приходит уведомление."""
+        """Delete the old panel and send a new one: this is how a notification arrives."""
         text, kb = self.render()
         await self._post(text, kb, sound=sound)
 
@@ -900,13 +899,13 @@ class Panel:
             await self.drop_message(old)
 
     async def drop_message(self, mid: int) -> None:
-        """Удалить сообщение; старше 48 ч Telegram удалить не даёт — тогда убрать текст и кнопки."""
+        """Delete a message; Telegram won't delete ones older than 48 h, so then remove the text and buttons."""
         try:
             await self.bot.call("deleteMessage", chat_id=self.bot.owner, message_id=mid)
         except RuntimeError:
             try:
                 await self.bot.call("editMessageText", chat_id=self.bot.owner, message_id=mid,
-                                    text="⤵️ Панель обновлена, она ниже.", reply_markup={"inline_keyboard": []})
+                                    text="⤵️ The panel was updated, it is below.", reply_markup={"inline_keyboard": []})
             except RuntimeError:
                 pass
 
@@ -914,7 +913,7 @@ class Panel:
         if self.st.get("msg_id") and db.now() - (self.st.get("rendered_at") or 0) >= REFRESH_EVERY:
             await self.show()
 
-    # ---------- нажатия ----------
+    # ---------- button presses ----------
     async def on_callback(self, data: str, cq: dict) -> None:
         parts = data.split(":", 2)
         act = parts[1] if len(parts) > 1 else ""
@@ -930,15 +929,15 @@ class Panel:
             if act == "r" and arg:
                 it = next((i for i in self.items() if i.nid == arg), None)
                 n = await self.bot.ack([arg])
-                toast = "Убрано из списка" if n else "Уже прочитано"
+                toast = "Removed from the list" if n else "Already read"
                 if n and it:
-                    self.flash(f"👁 Прочитано: {it.name}")
+                    self.flash(f"👁 Read: {it.name}")
                 st["view"] = "list" if st.get("scope") else "home"
-            elif act == "ra":  # кнопка на главной; со старых панелей может прийти и из списка
+            elif act == "ra":  # button on the home view; old panels may send it from the list too
                 ids = [i.nid for i in self.items() if i.imp <= 2] if st["view"] != "list" else \
                     [i.nid for i in self.in_scope(self.items(), st.get("scope")) if i.imp <= 2]
                 n = await self.bot.ack(ids)
-                self.flash(f"⚪ Неважное помечено прочитанным: {n}")
+                self.flash(f"⚪ Unimportant marked as read: {n}")
             elif act == "h":
                 self.go_home()
             elif act == "s" and sarg:
@@ -970,7 +969,7 @@ class Panel:
                             d["skipped"] = True
                             self.conn.execute("UPDATE messages SET meeting=? WHERE id=?",
                                               (json.dumps(d, ensure_ascii=False), mid))
-                    toast = "Встреча пропущена"
+                    toast = "Meeting skipped"
             elif act == "mx" and arg:
                 it = next((i for i in self.items() if i.nid == arg), None)
                 target = self.replies.target_of_notif(arg)
@@ -980,14 +979,14 @@ class Panel:
             elif act == "mc" and arg:
                 toast = await self._calendar_view(arg)
             elif act == "mcy" and arg:
-                # своя SQLite-сессия в потоке: соединение панели нельзя отдавать в другой поток
+                # own SQLite session in the thread: the panel's connection must not be passed to another thread
                 ok, line = await asyncio.to_thread(lambda: pending.execute(db.connect(), arg))
                 self.flash(line)
-                toast = "Готово" if ok else "Не получилось"
+                toast = "Done" if ok else "Failed"
                 st.update(view="detail" if st.get("item") else "home", cal=None)
             elif act == "mcn" and arg:
-                pending.drop(self.conn, arg, "Глеб: не ставить")
-                self.flash("✖️ В календарь не ставлю")
+                pending.drop(self.conn, arg, "Gleb: don't add")
+                self.flash("✖️ Not adding to calendar")
                 st.update(view="detail" if st.get("item") else "home", cal=None)
             elif act == "pv" and sarg:
                 st.update(view="pay", ex=sarg)
@@ -999,11 +998,11 @@ class Panel:
                 r = exchange.get(self.conn, sarg)
                 if r and r["status"] == exchange.TAKEN:
                     if act == "pn":
-                        exchange.set_status(self.conn, sarg, exchange.REJECTED, "Глеб: не надо")
-                        self.flash(f"🚫 Напоминание не отправляю: {r['who'] or sarg}")
+                        exchange.set_status(self.conn, sarg, exchange.REJECTED, "Gleb: not needed")
+                        self.flash(f"🚫 Not sending the reminder: {r['who'] or sarg}")
                     else:
-                        exchange.set_status(self.conn, sarg, exchange.DONE, "отправлено вручную (копия текста)")
-                        self.flash(f"💸 Отмечено как отправленное: {r['who'] or sarg}")
+                        exchange.set_status(self.conn, sarg, exchange.DONE, "sent manually (copied text)")
+                        self.flash(f"💸 Marked as sent: {r['who'] or sarg}")
                 self.go_home()
                 st.update(ex=None, copy=None)
             elif act == "cy" and arg:
@@ -1011,9 +1010,9 @@ class Panel:
                 m = (it.meeting or {}) if it else {}
                 guess = exchange.guess_student(it.last.get("sender") or "", (m.get("analysis") or {}).get("student_id"),
                                                (m.get("meeting") or {}).get("student"), self._students()) if it else None
-                toast = self._save_contact(arg, guess["id"], "ученик") if guess else "Не понял, кто это"
+                toast = self._save_contact(arg, guess["id"], "student") if guess else "Couldn't tell who this is"
             elif act == "cn" and arg:
-                toast = self._save_contact(arg, None, "другое")
+                toast = self._save_contact(arg, None, "other")
             elif act == "cp" and arg:
                 st.update(view="pick", pick={"nid": arg})
             elif act == "cs" and sarg:
@@ -1025,7 +1024,7 @@ class Panel:
                 nid, _, r = sarg.partition(".")
                 pk = st.get("pick") or {}
                 if nid.isdigit() and pk.get("sid") and pk.get("nid") == int(nid):
-                    toast = self._save_contact(int(nid), pk["sid"], "ученик" if r == "u" else "родитель")
+                    toast = self._save_contact(int(nid), pk["sid"], "student" if r == "u" else "parent")
             elif act == "b" and st["view"] in ("cal", "copy"):
                 st.update(view="detail" if st.get("item") else "home", cal=None, copy=None)
             elif act == "b":
@@ -1056,8 +1055,8 @@ class Panel:
             elif act == "sr":
                 sel = list(st.get("sel") or [])
                 n = await self.bot.ack(sel)
-                self.flash(f"👁 Прочитано: {n}")
-                toast = f"Прочитано: {n}"
+                self.flash(f"👁 Read: {n}")
+                toast = f"Read: {n}"
                 st.update(view="list", sel=None)
             elif act == "st":
                 if st.get("sel"):
@@ -1078,12 +1077,12 @@ class Panel:
                 if self.replies.confirm(arg):
                     agreed = self._after_confirm(arg)
                     o = self.replies.row(arg)
-                    self.flash(f"⏳ Отправляю ответ: {short_name(self.replies.who(o['target_id']))}…")
-                    # согласие: на главной сразу «📅 Поставить в календарь»
+                    self.flash(f"⏳ Sending reply: {short_name(self.replies.who(o['target_id']))}…")
+                    # acceptance: the home view shows "📅 Add to calendar" right away
                     st.update(view="home" if agreed or not st.get("scope") else "list", oid=None)
-                    toast = "Отправляю"
+                    toast = "Sending"
                 else:
-                    toast = "Уже отправлено или отменено"
+                    toast = "Already sent or cancelled"
                     st["view"] = "list" if st.get("scope") else "home"
             elif act == "oe" and arg:
                 o = self.replies.row(arg)
@@ -1091,7 +1090,7 @@ class Panel:
                     st.update(view="reply", oid=arg)
             elif act == "oc" and arg:
                 if self.replies.cancel(arg):
-                    self.flash("✖️ Ответ не отправлен")
+                    self.flash("✖️ Reply not sent")
                 st.update(view="detail" if st.get("item") else "home", oid=None)
             elif act == "or" and arg:
                 if self.replies.retry(arg):
@@ -1099,7 +1098,7 @@ class Panel:
                     await self._to_preview(arg)
             await self._answer(cq, toast)
             if cq.get("message", {}).get("message_id") not in (None, st.get("msg_id")):
-                await self.drop_message(cq["message"]["message_id"])  # кнопка со старой панели
+                await self.drop_message(cq["message"]["message_id"])  # button from an old panel
             await self.show()
 
     async def _answer(self, cq, text=""):
@@ -1109,12 +1108,12 @@ class Panel:
             pass
 
     async def _trash(self, nid: int) -> str:
-        """Письма строки → «Корзина» их ящика; статус «в корзине» в базе и таблице."""
+        """The row's emails → their mailbox Trash; status "trashed" in the DB and the sheet."""
         it = next((i for i in self.items() if i.nid == nid), None)
         back = "list" if self.st.get("scope") else "home"
         if it is None or not self.replies.can_trash(it.last):
             self.st["view"] = back
-            return "Уже не актуально"
+            return "No longer relevant"
         acc = self.replies.mail[it.src]
         moved, err = [], None
         for m in it.msgs:
@@ -1125,7 +1124,7 @@ class Panel:
                 moved.append(m["id"])
             except Exception as ex:
                 err = f"{type(ex).__name__}: {str(ex)[:200]}"
-                log.error("В корзину не переместилось %s: %s", m["id"], err)
+                log.error("Not moved to trash %s: %s", m["id"], err)
                 break
         if moved:
             q = ",".join("?" * len(moved))
@@ -1134,24 +1133,24 @@ class Panel:
                 if len(moved) == len([m for m in it.msgs if m["status"] not in CLOSED]):
                     self.conn.execute("UPDATE notifications SET state='done', next_at=NULL WHERE id=?", (nid,))
             asyncio.create_task(self._sheet_status(moved, TRASHED))
-            self.flash(f"🗑 В корзине ({folder}): {it.name}" + (f", писем: {len(moved)}" if len(moved) > 1 else ""))
+            self.flash(f"🗑 In trash ({folder}): {it.name}" + (f", emails: {len(moved)}" if len(moved) > 1 else ""))
         if err:
-            self.flash(f"❌ Не переместилось: {err}")
+            self.flash(f"❌ Not moved: {err}")
         self.st["view"] = back if not err else "detail"
-        return "Перемещено в корзину" if moved and not err else "Не получилось"
+        return "Moved to trash" if moved and not err else "Failed"
 
     async def _sheet_status(self, ids: list[str], status: str) -> None:
         if await self.bot.ensure_sheets():
             try:
                 await asyncio.to_thread(with_retry, self.bot.sheets.set_status, ids, status)
             except Exception as ex:
-                log.error("Статус «%s» не записался в таблицу: %s", status, ex)
+                log.error("Status \"%s\" was not written to the sheet: %s", status, ex)
 
     async def _start_reply(self, nid: int, use_draft: bool) -> str:
         target = self.replies.target_of_notif(nid)
         why = self.replies.block(target)
         if why:
-            return f"Нельзя ответить: {why}"
+            return f"Can't reply: {why}"
         self.replies.cancel_if_empty(self.st.get("oid"))
         oid = self.replies.new_draft(target)
         self.st.update(view="reply", oid=oid, item=nid)
@@ -1163,11 +1162,11 @@ class Panel:
         o = self.replies.row(oid)
         if not o or o["status"] != "draft":
             self.st["view"] = "list" if self.st.get("scope") else "home"
-            return "Уже не актуально"
+            return "No longer relevant"
         draft = await self.replies.take_draft(oid)
         if not draft:
             self.st.update(view="reply", oid=oid)
-            return "Черновика нет: напишите текст сообщением"
+            return "No draft: write the text as a message"
         self.replies.set_text(oid, draft)
         await self._to_preview(oid)
         return ""
@@ -1176,7 +1175,7 @@ class Panel:
         _, can_send = await self.replies.build_preview(oid)
         self.st.update(view="preview", oid=oid, can_send=can_send)
 
-    # ---------- текст от Глеба ----------
+    # ---------- text from Gleb ----------
     async def on_text(self, text: str) -> None:
         async with self.lock:
             self.st["flash"] = []
@@ -1190,5 +1189,5 @@ class Panel:
                 self.replies.set_text(o["id"], text)
                 await self._to_preview(o["id"])
             else:
-                self.flash("💡 Чтобы ответить, откройте сообщение и нажмите «✍️ Ответить».")
+                self.flash("💡 To reply, open a message and tap \"✍️ Reply\".")
             await self.show()

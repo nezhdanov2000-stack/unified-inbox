@@ -1,17 +1,17 @@
-"""Лист «Обмен» — мост с проектом Daily Tracker (DT), и лист «Контакты».
+""""Exchange" sheet — the bridge to the Daily Tracker (DT) project, and the "Contacts" sheet.
 
-Строки «Обмена» в обе стороны сначала живут в локальной таблице `exchange` (SQLite),
-в Google Таблицу их пишет только inbox-notifier (flush): так строки из разных служб
-не путаются, а номер NN в id выдаёт SQLite.
+Exchange rows in both directions first live in the local `exchange` table (SQLite);
+only inbox-notifier writes them to the Google Sheet (flush): this way rows from different
+services do not get mixed up, and SQLite hands out the NN number in the id.
 
-От нас (UI), статус new — дальше их берёт DT:
-- lesson_added / lesson_moved / lesson_cancelled — после действия с календарём (pending.execute);
-- payment_claimed — оценщик увидел «я оплатил» (поле payment_claim).
-От DT: payment_reminder (в «сути» сумма долга и число уроков). Notifier раз в 15 минут
-берёт строки со статусом new → taken; Sonnet пишет черновик напоминания на языке ученика;
-в панели «Отправить / Изменить / Не надо». Отправлено → done, «Не надо» → rejected.
+From us (UI), status new — then DT picks them up:
+- lesson_added / lesson_moved / lesson_cancelled — after a calendar action (pending.execute);
+- payment_claimed — the evaluator saw "I paid" (payment_claim field).
+From DT: payment_reminder ("summary" holds the amount owed and the number of lessons). Every 15 minutes
+the notifier takes rows with status new → taken; Sonnet writes a reminder draft in the student's language;
+the panel shows "Send / Edit / Not needed". Sent → done, "Not needed" → rejected.
 
-«Контакты»: чей это чат (ученик / родитель / другое), один вопрос в панели на чат.
+"Contacts": whose chat this is (student / parent / other), one question per chat in the panel.
 """
 import logging
 import re
@@ -27,15 +27,15 @@ NEW, TAKEN, DONE, REJECTED = "new", "taken", "done", "rejected"
 LESSON_TYPES = {"create": "lesson_added", "move": "lesson_moved", "delete": "lesson_cancelled"}
 PAYMENT_CLAIMED, PAYMENT_REMINDER = "payment_claimed", "payment_reminder"
 DT_TYPES = {PAYMENT_REMINDER}
-ROLES = ("ученик", "родитель", "другое")
+ROLES = ("student", "parent", "other")
 TS_FMT = "%Y-%m-%d %H:%M"
 
-# колонка листа -> поле таблицы exchange
-COLS = {"id": "id", "создано": "created_at", "от": "origin", "тип": "type", "Student ID": "student_id",
-        "кто": "who", "суть": "summary", "дата урока": "lesson_date", "исходное сообщение": "source_msg",
-        "статус": "status", "результат": "result", "обработано": "processed_at"}
-CONTACT_COLS = {"источник": "source", "чат/адрес": "chat_key", "имя": "name", "Student ID": "student_id",
-                "роль": "role"}
+# sheet column -> exchange table field
+COLS = {"id": "id", "created": "created_at", "from": "origin", "type": "type", "Student ID": "student_id",
+        "who": "who", "summary": "summary", "lesson date": "lesson_date", "source message": "source_msg",
+        "status": "status", "result": "result", "processed": "processed_at"}
+CONTACT_COLS = {"source": "source", "chat/address": "chat_key", "name": "name", "Student ID": "student_id",
+                "role": "role"}
 
 
 def _ts(v) -> str:
@@ -47,9 +47,9 @@ def get(conn, ex_id: str) -> dict | None:
     return dict(r) if r else None
 
 
-# ---------- строки от нас ----------
+# ---------- rows from us ----------
 def next_id(conn, prefix: str = "U", day: datetime | None = None) -> str:
-    """U-YYYYMMDD-NN; счётчик дня в SQLite общий для всех служб."""
+    """U-YYYYMMDD-NN; the daily counter in SQLite is shared by all services."""
     d = (day or datetime.now()).strftime("%Y%m%d")
     with db.tx(conn):
         k = f"exchange_seq:{prefix}-{d}"
@@ -67,38 +67,38 @@ def add_ui(conn, type_: str, *, student_id=None, who=None, summary=None, lesson_
         (ex_id, db.now(), UI, type_, student_id, who, (summary or "")[:500], lesson_date, source_msg, NEW))
     actions.record("exchange_add", id=ex_id, type=type_, student_id=student_id, who=who, summary=summary,
                    lesson_date=lesson_date, source_msg=source_msg)
-    log.info("Обмен: %s %s %s", ex_id, type_, summary)
+    log.info("Exchange: %s %s %s", ex_id, type_, summary)
     return ex_id
 
 
 def lesson_event(conn, op: str, p: dict, pl: dict) -> str | None:
-    """После записи урока в календарь (pending.execute): lesson_added / moved / cancelled."""
+    """After a lesson is written to the calendar (pending.execute): lesson_added / moved / cancelled."""
     if not pl.get("lesson") or op not in LESSON_TYPES:
         return None
     if op == "delete":
         when = pl.get("from") or ""
         day = (p.get("original") or {}).get("date")
-        summary = f"{pl['title']}: отмена урока {when} (Бангкок)"
+        summary = f"{pl['title']}: lesson cancelled {when} (Bangkok)"
     else:
         s = datetime.fromisoformat(pl["start"]).astimezone(gcal.TZ)
         day = s.strftime("%Y-%m-%d")
         slot = f"{gcal.fmt(s)}–{datetime.fromisoformat(pl['end']).astimezone(gcal.TZ):%H:%M}"
-        summary = (f"{pl['title']}: {pl.get('from')} → {slot} (Бангкок)" if op == "move"
-                   else f"{pl['title']}: урок {slot} (Бангкок)")
+        summary = (f"{pl['title']}: {pl.get('from')} → {slot} (Bangkok)" if op == "move"
+                   else f"{pl['title']}: lesson {slot} (Bangkok)")
     return add_ui(conn, LESSON_TYPES[op], student_id=p.get("student_id"), who=p.get("who"), summary=summary,
                   lesson_date=day, source_msg=p.get("message_id"))
 
 
 def payment_claimed(conn, msg: dict, claim: dict, summary: str = "") -> str | None:
-    """Ученик пишет, что оплатил. Один раз на сообщение."""
+    """The student says they paid. Once per message."""
     if not claim or not claim.get("detected"):
         return None
     if conn.execute("SELECT 1 FROM exchange WHERE type=? AND source_msg=?", (PAYMENT_CLAIMED, msg["id"])).fetchone():
         return None
     c = contact(conn, msg["chat_key"])
     amount = claim.get("amount")
-    money = " ".join(x for x in (_num(amount), claim.get("currency") or "") if x) or "сумма не названа"
-    text = f"Сообщает об оплате: {money}" + (f". {summary}" if summary else "")
+    money = " ".join(x for x in (_num(amount), claim.get("currency") or "") if x) or "amount not stated"
+    text = f"Reports payment: {money}" + (f". {summary}" if summary else "")
     return add_ui(conn, PAYMENT_CLAIMED, student_id=c["student_id"] if c else None,
                   who=msg.get("sender"), summary=text, source_msg=msg["id"])
 
@@ -109,24 +109,24 @@ def _num(v) -> str:
     return str(int(v)) if isinstance(v, (int, float)) and float(v).is_integer() else str(v)
 
 
-# ---------- строки от DT ----------
+# ---------- rows from DT ----------
 def take_dt(conn, sheet_rows: list[tuple[int, dict]]) -> list[str]:
-    """Строки от DT со статусом new → taken (локально; в лист уйдёт при flush). -> новые id."""
+    """DT rows with status new → taken (locally; goes to the sheet on flush). -> new ids."""
     taken = []
     for _, r in sheet_rows:
         ex_id = (r.get("id") or "").strip()
-        if (r.get("от") or "").strip().upper() != DT or (r.get("статус") or "").strip().lower() != NEW:
+        if (r.get("from") or "").strip().upper() != DT or (r.get("status") or "").strip().lower() != NEW:
             continue
-        if not ex_id or (r.get("тип") or "").strip() not in DT_TYPES or get(conn, ex_id):
+        if not ex_id or (r.get("type") or "").strip() not in DT_TYPES or get(conn, ex_id):
             continue
         conn.execute(
             """INSERT INTO exchange(id, created_at, origin, type, student_id, who, summary, lesson_date, source_msg,
                status, synced) VALUES(?,?,?,?,?,?,?,?,?,?,0)""",
-            (ex_id, db.now(), DT, r["тип"].strip(), (r.get("Student ID") or "").strip() or None,
-             r.get("кто") or None, r.get("суть") or "", r.get("дата урока") or None,
-             r.get("исходное сообщение") or None, TAKEN))
-        actions.record("exchange_taken", id=ex_id, type=r["тип"], student_id=r.get("Student ID"),
-                       summary=r.get("суть"))
+            (ex_id, db.now(), DT, r["type"].strip(), (r.get("Student ID") or "").strip() or None,
+             r.get("who") or None, r.get("summary") or "", r.get("lesson date") or None,
+             r.get("source message") or None, TAKEN))
+        actions.record("exchange_taken", id=ex_id, type=r["type"], student_id=r.get("Student ID"),
+                       summary=r.get("summary"))
         taken.append(ex_id)
     return taken
 
@@ -138,26 +138,26 @@ def set_status(conn, ex_id: str, status: str, result: str | None = None) -> None
 
 
 def reminders(conn) -> list[dict]:
-    """Напоминания об оплате, которые ждут решения Глеба (для панели)."""
+    """Payment reminders waiting for Gleb's decision (for the panel)."""
     return [dict(r) for r in conn.execute(
         "SELECT * FROM exchange WHERE origin=? AND type=? AND status=? ORDER BY created_at",
         (DT, PAYMENT_REMINDER, TAKEN))]
 
 
 def follow_outbox(conn) -> list[str]:
-    """Судьба отправленных напоминаний: sent → done, cancelled → снова ждёт решения. -> строки для панели."""
+    """What happened to sent reminders: sent → done, cancelled → waits for a decision again. -> lines for the panel."""
     lines = []
     for r in conn.execute("SELECT e.id, e.who, o.status, o.result FROM exchange e JOIN outbox o ON o.id=e.outbox_id "
                           "WHERE e.origin=? AND e.status=?", (DT, TAKEN)).fetchall():
         if r["status"] == "sent":
-            set_status(conn, r["id"], DONE, r["result"] or "отправлено")
-            lines.append(f"💸 Напоминание об оплате отправлено: {r['who'] or r['id']}")
+            set_status(conn, r["id"], DONE, r["result"] or "sent")
+            lines.append(f"💸 Payment reminder sent: {r['who'] or r['id']}")
         elif r["status"] == "cancelled":
             conn.execute("UPDATE exchange SET outbox_id=NULL WHERE id=?", (r["id"],))
         elif r["status"] == "error":
             conn.execute("UPDATE exchange SET outbox_id=NULL, result=? WHERE id=?",
-                         (f"ошибка отправки: {(r['result'] or '')[:300]}", r["id"]))
-            lines.append(f"❌ Напоминание не ушло: {r['who'] or r['id']}")
+                         (f"send error: {(r['result'] or '')[:300]}", r["id"]))
+            lines.append(f"❌ Reminder was not sent: {r['who'] or r['id']}")
     return lines
 
 
@@ -171,11 +171,11 @@ def student_name(student_id: str | None) -> str | None:
 
 
 def reminder_chat(conn, student_id: str | None):
-    """Последний личный чат с этим учеником (по «Контактам»): строка messages или None."""
+    """Latest personal chat with this student (from "Contacts"): a messages row or None."""
     if not student_id:
         return None
     keys = [r["chat_key"] for r in conn.execute(
-        "SELECT chat_key FROM contacts WHERE student_id=? AND role IN ('ученик','родитель')", (student_id,))]
+        "SELECT chat_key FROM contacts WHERE student_id=? AND role IN ('student','parent')", (student_id,))]
     if not keys:
         return None
     q = ",".join("?" * len(keys))
@@ -187,25 +187,25 @@ REMINDER_SCHEMA = {
     "properties": {"language": {"type": "string"}, "text": {"type": "string"}},
     "required": ["language", "text"],
 }
-REMINDER_PROMPT = """Ты помогаешь репетитору Глебу написать ученику (или его родителю) короткое вежливое
-напоминание об оплате уроков. Пиши на том языке, на котором с ним идёт переписка (по примерам ниже);
-если примеров нет — по-русски. Тон тёплый, без давления и без извинений; назови сумму и число уроков
-ровно как в данных, ничего не придумывай (ни реквизитов, ни сроков). 2–4 предложения, без подписи.
-Верни language (название языка) и text (готовый текст сообщения)."""
+REMINDER_PROMPT = """You help Gleb, a tutor, write a short polite reminder to a student (or their parent)
+about paying for lessons. Write in the language of your conversation with this person (see the examples below);
+if there are no examples, write in Russian. Warm tone, no pressure and no apologies; state the amount and the number
+of lessons exactly as in the data, do not make anything up (no payment details, no deadlines). 2–4 sentences, no signature.
+Return language (the name of the language) and text (the ready message text)."""
 
 
 async def make_draft(conn, ex: dict) -> str:
-    """Черновик напоминания (Sonnet). Сохраняет в exchange.draft и chat_key."""
+    """Reminder draft (Sonnet). Saves it to exchange.draft and chat_key."""
     from .evaluator import run_claude
     target = reminder_chat(conn, ex.get("student_id"))
-    name = student_name(ex.get("student_id")) or ex.get("who") or "ученик"
-    lines = [f"Ученик: {name}", f"Данные от учёта (сумма долга, число уроков): {ex.get('summary') or ''}"]
+    name = student_name(ex.get("student_id")) or ex.get("who") or "student"
+    lines = [f"Student: {name}", f"Data from the tracker (amount owed, number of lessons): {ex.get('summary') or ''}"]
     if target is not None:
-        lines.append(f"Чат: {target['sender']}")
+        lines.append(f"Chat: {target['sender']}")
         rows = conn.execute("SELECT text FROM messages WHERE chat_key=? AND text!='' ORDER BY ts DESC LIMIT 6",
                             (target["chat_key"],)).fetchall()
         if rows:
-            lines.append("Последние сообщения этого человека (для языка):")
+            lines.append("Latest messages from this person (for the language):")
             lines += [f"- {(r['text'] or '')[:300]}" for r in reversed(rows)]
     res = await run_claude(REMINDER_PROMPT, REMINDER_SCHEMA, [{"type": "text", "text": "\n".join(lines)}])
     text = (res.get("text") if isinstance(res, dict) else str(res or "")).strip()
@@ -214,7 +214,7 @@ async def make_draft(conn, ex: dict) -> str:
     return text
 
 
-# ---------- контакты ----------
+# ---------- contacts ----------
 def contact(conn, chat_key: str) -> dict | None:
     r = conn.execute("SELECT * FROM contacts WHERE chat_key=?", (chat_key,)).fetchone()
     return dict(r) if r else None
@@ -237,8 +237,8 @@ def _norm(s: str) -> str:
 
 def guess_student(sender: str, hint_id: str | None = None, hint_name: str | None = None,
                   students: list[dict] | None = None) -> dict | None:
-    """Кто из Students этот собеседник: по student_id из анализа встречи, имени из оценки или имени отправителя.
-    Неоднозначно (два ученика с одним именем) — None."""
+    """Which Students entry this person is: by student_id from the meeting analysis, the name from the evaluation
+    or the sender name. Ambiguous (two students with the same name) — None."""
     st = students if students is not None else gcal.students()
     if hint_id:
         s = next((s for s in st if s["id"] == hint_id), None)
@@ -254,24 +254,24 @@ def guess_student(sender: str, hint_id: str | None = None, hint_name: str | None
     return None
 
 
-# ---------- запись в лист (только notifier) ----------
+# ---------- writing to the sheet (notifier only) ----------
 def sheet_values(r: dict) -> dict:
     out = {h: r.get(f) for h, f in COLS.items()}
-    out["создано"] = _ts(r["created_at"])
-    out["обработано"] = _ts(r.get("processed_at"))
+    out["created"] = _ts(r["created_at"])
+    out["processed"] = _ts(r.get("processed_at"))
     return out
 
 
 def flush(conn, sheets) -> int:
-    """Несохранённые изменения → листы «Обмен» и «Контакты». Синхронно (из to_thread)."""
+    """Unsaved changes → the "Exchange" and "Contacts" sheets. Synchronous (call from to_thread)."""
     n = 0
     for r in conn.execute("SELECT * FROM exchange WHERE synced=0 ORDER BY created_at").fetchall():
         r = dict(r)
         vals = sheet_values(r)
-        if r["origin"] == DT:  # строку DT не переписываем целиком: только статус, результат, время
-            vals = {k: vals[k] for k in ("статус", "результат", "обработано")}
+        if r["origin"] == DT:  # a DT row is not rewritten in full: only status, result, time
+            vals = {k: vals[k] for k in ("status", "result", "processed")}
             if not sheets.update_by_key(EXCHANGE, r["id"], vals):
-                log.warning("Строка DT %s пропала из листа", r["id"])
+                log.warning("DT row %s is missing from the sheet", r["id"])
         elif not sheets.update_by_key(EXCHANGE, r["id"], vals):
             sheets.append(EXCHANGE, vals)
         conn.execute("UPDATE exchange SET synced=1 WHERE id=?", (r["id"],))

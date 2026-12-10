@@ -10,7 +10,7 @@ ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.collector
 Environment=PYTHONUNBUFFERED=1
 Restart=always
 RestartSec=10
-# если сессия Telegram не авторизована (код 2) — не долбить перезапусками
+# if the Telegram session is not authorized (code 2), do not keep restarting
 RestartPreventExitStatus=2
 
 [Install]

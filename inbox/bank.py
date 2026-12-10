@@ -1,18 +1,18 @@
-"""Банковские уведомления: распознаются кодом, без вызова Claude.
+"""Bank notifications: detected by code, without calling Claude.
 
-- Сбер: СМС, которые Глеб пересылает себе письмом с темой «SBER» со своего же ящика.
-  Свои адреса берутся из MAIL_ACCOUNTS (логины ящиков), в коде их нет.
-- KBank: уведомления K PLUS (KPLUS@kasikornbank.com) — «Result of Funds Transfer» и т. п.
+- Sber: text messages that Gleb forwards to himself by email with subject "SBER" from his own mailbox.
+  His own addresses come from MAIL_ACCOUNTS (mailbox logins); they are not in the code.
+- KBank: K PLUS notifications (KPLUS@kasikornbank.com) — "Result of Funds Transfer" and so on.
 
-Такие письма получают тип «банк», важность 1 и статус «увидено»: уведомления нет,
-в панель и вечернюю сводку они не попадают, ночная чистка удаляет строку как обычно.
-Ярлыки, флаги и папки в ящике не трогаются: письма потом забирает Daily Tracker.
+Such emails get kind "bank", importance 1 and status "seen": no notification,
+they don't show up in the panel or the evening digest; the nightly cleanup deletes the row as usual.
+Labels, flags and folders in the mailbox are left alone: Daily Tracker picks the emails up later.
 """
 import re
 
-KIND = "банк"
+KIND = "bank"
 KBANK_SENDERS = {"kplus@kasikornbank.com"}
-_SBER_SUBJECT = re.compile(r"^\s*(?:(?:fwd?|fw|пересл)\s*:\s*)*sber\b", re.I)
+_SBER_SUBJECT = re.compile(r"^\s*(?:(?:fwd?|fw|пересл)\s*:\s*)*sber\b", re.I)  # matches Russian and English forward prefixes
 
 
 def detect(from_addr: str, subject: str, own_addrs: set[str]) -> str | None:
@@ -26,7 +26,7 @@ def detect(from_addr: str, subject: str, own_addrs: set[str]) -> str | None:
 
 
 def preset(bank: str, subject: str) -> dict:
-    name = {"sber": "Сбер", "kbank": "KBank"}[bank]
+    name = {"sber": "Sber", "kbank": "KBank"}[bank]
     return {"importance": 1, "summary": f"{name}: {subject}"[:300],
-            "reason": f"банковское уведомление ({name}), без оценки Claude",
-            "status": "увидено", "notify": False}
+            "reason": f"bank notification ({name}), not evaluated by Claude",
+            "status": "seen", "notify": False}

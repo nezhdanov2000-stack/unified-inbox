@@ -1,19 +1,19 @@
-"""Бот уведомлений (Telegram Bot API, long polling): одно сообщение-панель (panel.py).
+"""Notification bot (Telegram Bot API, long polling): a single panel message (panel.py).
 
-- Новое входящее: старая панель удаляется, присылается новая. Важность 3–5 со звуком,
-  1–2 без звука (disable_notification).
-- Важность 5: повтор той же пересылкой панели каждые URGENT_REPEAT_SECONDS (3 мин),
-  пока не нажато «👁». Важность 3–4: одно напоминание через NORMAL_REMINDER_SECONDS (1 ч).
-- Вечерняя сводка в DIGEST_TIME — тоже пересылка панели с итогом дня наверху.
-- «👁 Прочитал» ставит статус «увидено» в БД и в листе «Входящие»; отвеченное
-  («отвечено») и прочитанное из панели исчезает.
-- Ответы (Telegram и почта): ✍️ / 📝 у строки → предпросмотр в панели → «Отправить».
-  Плюс строки листа «Исходящие» со статусом «подтверждено». См. bot_replies.py.
-- Служебные предупреждения сборщиков (alerts.py) — строкой «⚠️» наверху панели.
+- New incoming message: the old panel is deleted and a new one is sent. Importance 3–5 with sound,
+  1–2 silent (disable_notification).
+- Importance 5: the panel is re-sent the same way every URGENT_REPEAT_SECONDS (3 min)
+  until "👁" is pressed. Importance 3–4: one reminder after NORMAL_REMINDER_SECONDS (1 h).
+- Evening digest at DIGEST_TIME: also a re-sent panel with the day's summary on top.
+- "👁 Read" sets status "seen" in the DB and in the "Inbox" sheet; answered
+  ("answered") and read items disappear from the panel.
+- Replies (Telegram and email): ✍️ / 📝 on a row → preview in the panel → "Send".
+  Plus rows of the "Outbox" sheet with status "confirmed". See bot_replies.py.
+- Service warnings from collectors (alerts.py) appear as a "⚠️" line at the top of the panel.
 
-Бот отвечает только владельцу (OWNER_CHAT_ID). Сам бот третьим лицам ничего не шлёт:
-подтверждённые ответы отправляют сборщики (очередь outbox).
-Запуск: .venv/bin/python -m inbox.notifier
+The bot answers only the owner (OWNER_CHAT_ID). The bot itself sends nothing to third parties:
+confirmed replies are sent by the collectors (outbox queue).
+Run: .venv/bin/python -m inbox.notifier
 """
 import asyncio
 import logging
@@ -31,19 +31,19 @@ from .sheets import Sheets, with_retry
 
 log = logging.getLogger("notifier")
 
-SEEN = "увидено"
-EXCHANGE_FLUSH_SECONDS = 60       # наши строки «Обмена» и «Контакты» → лист
-EXCHANGE_READ_SECONDS = 15 * 60   # строки от Daily Tracker (payment_reminder) ← лист
+SEEN = "seen"
+EXCHANGE_FLUSH_SECONDS = 60       # our "Exchange" and "Contacts" rows → sheet
+EXCHANGE_READ_SECONDS = 15 * 60   # rows from Daily Tracker (payment_reminder) ← sheet
 CLEANUP_KEY = "panel_cleanup_v1"
 
 
 class Bot:
     def __init__(self):
         if not config.BOT_TOKEN:
-            log.error("BOT_TOKEN не задан в .env")
+            log.error("BOT_TOKEN is not set in .env")
             sys.exit(2)
         self.api = f"https://api.telegram.org/bot{config.BOT_TOKEN}/"
-        # токен в URL — не даём httpx писать URL в лог
+        # the token is in the URL: don't let httpx log URLs
         logging.getLogger("httpx").setLevel(logging.WARNING)
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(40, connect=10))
         self.conn = db.connect()
@@ -59,7 +59,7 @@ class Bot:
             try:
                 self.sheets = await asyncio.to_thread(Sheets)
             except Exception as e:
-                log.error("Google Таблица недоступна: %s", e)
+                log.error("Google Sheet is unavailable: %s", e)
                 return False
         return True
 
@@ -68,7 +68,7 @@ class Bot:
         try:
             r = await self.http.post(self.api + method, json=params)
         except httpx.HTTPError as e:
-            raise RuntimeError(f"{method}: сеть: {type(e).__name__}") from None
+            raise RuntimeError(f"{method}: network: {type(e).__name__}") from None
         try:
             data = r.json()
         except ValueError:
@@ -81,9 +81,9 @@ class Bot:
     def owner(self) -> int:
         return config.OWNER_CHAT_ID or int(db.kv_get(self.conn, "tg_owner_id", 0) or 0)
 
-    # ---------- новое и повторы ----------
+    # ---------- new items and repeats ----------
     def dispatch(self) -> bool | None:
-        """Что пришло и что пора повторить. True — панель со звуком, False — без звука, None — ничего."""
+        """What arrived and what is due for a repeat. True: panel with sound, False: silent, None: nothing."""
         now = db.now()
         sound = None
         new, rep = [], []
@@ -94,7 +94,7 @@ class Bot:
                ORDER BY importance DESC, id""", (now,)).fetchall()
         for n in rows:
             imp = n["importance"]
-            if n["state"] == "digest":  # важность 1–2: в панель без звука
+            if n["state"] == "digest":  # importance 1–2: into the panel silently
                 self.conn.execute("UPDATE notifications SET sends=1, next_at=NULL WHERE id=?", (n["id"],))
                 sound = sound or False
                 new.append(n)
@@ -104,7 +104,7 @@ class Bot:
             elif n["state"] == "pending":
                 next_at = now + config.NORMAL_REMINDER_SECONDS
             else:
-                next_at = None  # 3–4: одно напоминание
+                next_at = None  # 3–4: one reminder
             (new if n["state"] == "pending" else rep).append(n)
             self.conn.execute(
                 "UPDATE notifications SET state='active', sends=sends+1, next_at=? "
@@ -112,13 +112,13 @@ class Bot:
             sound = True
         if sound is None:
             return None
-        self.panel.st["flash"] = []  # панель придёт заново: наверху только то, ради чего
+        self.panel.st["flash"] = []  # the panel is sent again: on top only the reason why
         if new:
-            self.panel.flash("🔔 Новое: " + ", ".join(self._who(n) for n in new[:4])
-                             + (f" и ещё {len(new) - 4}" if len(new) > 4 else ""))
+            self.panel.flash("🔔 New: " + ", ".join(self._who(n) for n in new[:4])
+                             + (f" and {len(new) - 4} more" if len(new) > 4 else ""))
         if rep:
-            self.panel.flash("🔁 Не прочитано: " + ", ".join(self._who(n) for n in rep[:4]))
-        log.info("Панель: новых %d, повторов %d, звук: %s", len(new), len(rep), sound)
+            self.panel.flash("🔁 Not read: " + ", ".join(self._who(n) for n in rep[:4]))
+        log.info("Panel: new %d, repeats %d, sound: %s", len(new), len(rep), sound)
         return sound
 
     def _who(self, n) -> str:
@@ -126,7 +126,7 @@ class Bot:
         r = self.conn.execute("SELECT sender FROM messages WHERE id=?", (ids[-1],)).fetchone() if ids else None
         return short_name(r["sender"]) if r else "?"
 
-    # ---------- вечерняя сводка (в панели) ----------
+    # ---------- evening digest (in the panel) ----------
     def _digest_due(self) -> bool:
         hh, mm = (int(x) for x in config.DIGEST_TIME.split(":"))
         now = datetime.now()
@@ -137,17 +137,17 @@ class Bot:
     def digest_text(self) -> str:
         since = int((datetime.now() - timedelta(days=1)).timestamp())
         c = self.conn
-        # банковские уведомления (bank.py) в сводку не входят
+        # bank notifications (bank.py) are not counted in the digest
         got = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND IFNULL(kind,'')!=?",
                         (since, BANK)).fetchone()[0]
-        answered = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND status='отвечено' "
+        answered = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND status='answered' "
                              "AND IFNULL(kind,'')!=?", (since, BANK)).fetchone()[0]
         sent = c.execute("SELECT COUNT(*) FROM outbox WHERE status='sent' AND sent_at>=?", (since,)).fetchone()[0]
         cnt = [0, 0, 0]
         for i in self.panel.items():
             cnt[group_of(i.imp)] += 1
-        return (f"🗒 Сводка за день: пришло {got}, отвечено {answered} (отсюда {sent}). "
-                f"Ждут: 🔴 {cnt[0]} · 🟡 {cnt[1]} · ⚪ {cnt[2]}")
+        return (f"🗒 Daily summary: received {got}, answered {answered} (from here {sent}). "
+                f"Waiting: 🔴 {cnt[0]} · 🟡 {cnt[1]} · ⚪ {cnt[2]}")
 
     def digest(self, force: bool = False) -> bool:
         if not force and not self._digest_due():
@@ -156,10 +156,10 @@ class Bot:
         if self.panel.st["view"] not in ("reply", "preview"):
             self.panel.go_home()
         self.panel.st["flash"] = [self.digest_text()]
-        log.info("Вечерняя сводка в панели")
+        log.info("Evening digest in the panel")
         return True
 
-    # ---------- «Прочитал» ----------
+    # ---------- "Read" ----------
     async def ack(self, notif_ids: list[int]) -> int:
         n = 0
         with db.tx(self.conn):
@@ -172,19 +172,19 @@ class Bot:
                     "UPDATE notifications SET state='acked', acked_at=?, next_at=NULL WHERE id=?", (db.now(), nid))
                 if ids:
                     self.conn.execute(
-                        f"UPDATE messages SET status=? WHERE id IN ({','.join('?' * len(ids))}) AND status='новое'",
+                        f"UPDATE messages SET status=? WHERE id IN ({','.join('?' * len(ids))}) AND status='new'",
                         [SEEN, *ids])
                 n += 1
         if n:
-            log.info("Прочитано уведомлений: %d", n)
+            log.info("Notifications marked read: %d", n)
             asyncio.create_task(self.sync_seen())
         return n
 
     def sync_answered(self) -> bool:
-        """Ответ уже отправлен (pipeline.mark_answered): закрыть уведомления, строка уйдёт из панели."""
+        """The reply was already sent (pipeline.mark_answered): close the notifications, the row leaves the panel."""
         n = self.conn.execute("UPDATE notifications SET state='done', next_at=NULL WHERE state='answered'").rowcount
         if n:
-            log.info("Закрыто отвеченных: %d", n)
+            log.info("Closed as answered: %d", n)
         return n > 0
 
     async def sync_seen(self) -> None:
@@ -197,21 +197,21 @@ class Bot:
                 await asyncio.to_thread(with_retry, self.sheets.set_status, db.loads(n["message_ids"], []), SEEN)
                 self.conn.execute("UPDATE notifications SET sheet_done=1 WHERE id=?", (n["id"],))
             except Exception as e:
-                log.error("Статус «увидено» не записался в таблицу: %s", e)
+                log.error("Status \"seen\" was not written to the sheet: %s", e)
                 return
 
     def new_alerts(self) -> bool:
         return self.conn.execute("UPDATE alerts SET shown=1 WHERE shown=0 AND dismissed=0").rowcount > 0
 
-    # ---------- один такт расписания ----------
+    # ---------- one scheduler tick ----------
     async def tick(self) -> None:
         p = self.panel
         async with p.lock:
             sound = self.dispatch()
             changed = self.sync_answered()
-            if pending.expire(self.conn):  # предложенные 7 дней без ответа → dropped
+            if pending.expire(self.conn):  # proposed with no answer for 7 days → dropped
                 changed = True
-            for line in exchange.follow_outbox(self.conn):  # напоминание об оплате ушло → done
+            for line in exchange.follow_outbox(self.conn):  # payment reminder sent → done
                 p.flash(line)
                 changed = True
             if self._exchange_new:
@@ -237,7 +237,7 @@ class Bot:
                 await p.maybe_refresh()
         await self.sync_seen()
 
-    # ---------- входящие апдейты ----------
+    # ---------- incoming updates ----------
     async def handle(self, upd: dict) -> None:
         if "callback_query" in upd:
             cq = upd["callback_query"]
@@ -247,8 +247,8 @@ class Bot:
             data = cq.get("data", "")
             if data.startswith("p:"):
                 await self.panel.on_callback(data, cq)
-            else:  # кнопки со старых уведомлений
-                await self.call("answerCallbackQuery", callback_query_id=cq["id"], text="Устарело: всё в панели")
+            else:  # buttons from old notifications
+                await self.call("answerCallbackQuery", callback_query_id=cq["id"], text="Outdated: everything is in the panel")
                 mid = cq.get("message", {}).get("message_id")
                 if mid and mid != self.panel.st.get("msg_id"):
                     await self.panel.drop_message(mid)
@@ -261,9 +261,9 @@ class Bot:
         if uid != self.owner:
             if text.startswith("/start") and not self.owner:
                 await self.call("sendMessage", chat_id=uid,
-                                text=f"Ваш id: {uid}. Впишите его в .env как OWNER_CHAT_ID и перезапустите бота.")
-            return  # чужим не отвечаем
-        # в чате остаётся только панель: сообщения Глеба убираем после того, как прочитали
+                                text=f"Your id: {uid}. Put it into .env as OWNER_CHAT_ID and restart the bot.")
+            return  # we don't answer strangers
+        # only the panel stays in the chat: Gleb's messages are removed once read
         try:
             await self.call("deleteMessage", chat_id=self.owner, message_id=msg["message_id"])
         except RuntimeError:
@@ -280,11 +280,11 @@ class Bot:
                 await p.repost(sound=False)
         elif text.startswith("/status"):
             c = self.conn
-            ne = c.execute("SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
+            ne = c.execute("SELECT COUNT(*) FROM messages WHERE eval_status='pending'").fetchone()[0]
             q = c.execute("SELECT COUNT(*) FROM outbox WHERE status IN (?,?)",
                           (outbox.CONFIRMED, outbox.SENDING)).fetchone()[0]
             async with p.lock:
-                p.st["flash"] = [f"ℹ️ Не оценено: {ne} · ответов в очереди на отправку: {q}"]
+                p.st["flash"] = [f"ℹ️ Not evaluated: {ne} · replies queued for sending: {q}"]
                 await p.show()
         elif text and not text.startswith("/"):
             await p.on_text(text)
@@ -300,15 +300,15 @@ class Bot:
                     try:
                         await self.handle(u)
                     except Exception:
-                        log.exception("Ошибка обработки апдейта")
+                        log.exception("Error while handling an update")
             except RuntimeError as e:
                 log.warning("getUpdates: %s", e)
                 await asyncio.sleep(5)
 
-    # ---------- лист «Обмен» (Daily Tracker) ----------
+    # ---------- "Exchange" sheet (Daily Tracker) ----------
     @staticmethod
     def _in_thread(fn, *args):
-        """Своё соединение SQLite в потоке: соединение бота нельзя отдавать в другой поток."""
+        """Own SQLite connection in the thread: the bot's connection must not be passed to another thread."""
         conn = db.connect()
         try:
             return fn(conn, *args)
@@ -322,18 +322,18 @@ class Bot:
             rows = await asyncio.to_thread(with_retry, exchange.dt_rows, self.sheets)
             taken = exchange.take_dt(self.conn, rows)
             if taken:
-                log.info("Обмен: от DT взято %d: %s", len(taken), ", ".join(taken))
-        # в лист: «taken» сразу, чтобы DT не ждал черновика
+                log.info("Exchange: taken from DT %d: %s", len(taken), ", ".join(taken))
+        # to the sheet: "taken" right away so DT does not wait for the draft
         n = await asyncio.to_thread(self._in_thread, lambda c: with_retry(exchange.flush, c, self.sheets))
         if n:
-            log.info("Обмен: записано в лист строк: %d", n)
+            log.info("Exchange: rows written to the sheet: %d", n)
         for ex in [r for r in exchange.reminders(self.conn) if r["draft"] is None]:
             try:
                 await exchange.make_draft(self.conn, ex)
                 self._exchange_new = True
-                log.info("Обмен: черновик напоминания %s готов", ex["id"])
+                log.info("Exchange: reminder draft %s is ready", ex["id"])
             except Exception as e:
-                log.error("Черновик напоминания %s не получился: %s", ex["id"], e)
+                log.error("Reminder draft %s failed: %s", ex["id"], e)
 
     async def exchange_loop(self) -> None:
         last_read = 0.0
@@ -344,7 +344,7 @@ class Bot:
                 if read_dt:
                     last_read = db.now()
             except Exception as e:
-                log.error("Обмен: %s: %s", type(e).__name__, str(e)[:300])
+                log.error("Exchange: %s: %s", type(e).__name__, str(e)[:300])
             await asyncio.sleep(EXCHANGE_FLUSH_SECONDS)
 
     async def schedule_loop(self) -> None:
@@ -353,19 +353,19 @@ class Bot:
                 if self.owner:
                     await self.tick()
                 elif not self._warned_no_owner:
-                    log.warning("Не знаю, кому слать: задайте OWNER_CHAT_ID или запустите сборщик")
+                    log.warning("No recipient known: set OWNER_CHAT_ID or start the collector")
                     self._warned_no_owner = True
             except Exception:
-                log.exception("Ошибка в цикле уведомлений")
+                log.exception("Error in the notification loop")
             await asyncio.sleep(5)
 
-    # ---------- переход на панель: убрать старые сообщения ----------
+    # ---------- switch to the panel: remove old messages ----------
     async def cleanup_old(self) -> None:
-        """Один раз: убрать из чата всё, что было до панели (уведомления, сводки, служебное).
+        """Once: remove from the chat everything sent before the panel (notifications, digests, service messages).
 
-        Историю чата Bot API не отдаёт, поэтому удаляются все id до панели пачками
-        (deleteMessages пропускает несуществующие). Сообщения старше 48 ч Telegram удалить
-        не даёт: у известных (уведомления, предпросмотры) текст заменяется на «—» и убираются кнопки.
+        The Bot API does not return chat history, so all ids below the panel are deleted in batches
+        (deleteMessages skips missing ones). Telegram does not allow deleting messages older than 48 h:
+        for known ones (notifications, previews) the text is replaced with "—" and the buttons are removed.
         """
         if db.kv_get(self.conn, CLEANUP_KEY) or not self.owner:
             return
@@ -390,21 +390,21 @@ class Bot:
                 continue
             except RuntimeError:
                 pass
-            try:  # ещё существует, но удалить нельзя (старше 48 ч)
+            try:  # still exists but can't be deleted (older than 48 h)
                 await self.call("editMessageText", chat_id=self.owner, message_id=mid, text="—",
                                 reply_markup={"inline_keyboard": []})
                 left += 1
             except RuntimeError:
-                pass  # уже удалено пачкой
+                pass  # already deleted in a batch
         db.kv_set(self.conn, CLEANUP_KEY, db.now())
-        log.info("Старые сообщения убраны (id < %d); старше 48 ч, заменены на «—»: %d", top, left)
+        log.info("Old messages removed (id < %d); older than 48 h, replaced with \"—\": %d", top, left)
 
     async def run(self) -> None:
         me = await self.call("getMe")
-        log.info("Бот @%s запущен, владелец: %s", me["username"], self.owner or "не задан")
+        log.info("Bot @%s started, owner: %s", me["username"], self.owner or "not set")
         await self.cleanup_old()
         if self.owner and self.panel.st.get("msg_id"):
-            async with self.panel.lock:  # новая версия бота — сразу перерисовать панель
+            async with self.panel.lock:  # new bot version: redraw the panel right away
                 await self.panel.show()
         await asyncio.gather(self.poll_loop(), self.schedule_loop(), self.exchange_loop())
 

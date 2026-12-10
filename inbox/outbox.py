@@ -1,13 +1,13 @@
-"""Очередь ответов (таблица outbox).
+"""Reply queue (outbox table).
 
-Ответ попадает в очередь только с подтверждением Глеба: кнопка «Отправить» в боте
-или статус «подтверждено» в листе «Исходящие». Отвечать можно только на сообщение,
-которое уже есть в базе: так ответ идёт только в существующий чат.
+A reply enters the queue only with Gleb's confirmation: the "Send" button in the bot
+or the status "confirmed" in the "Outbox" sheet. Replies are possible only to a message
+that is already in the DB: this way a reply goes only to an existing chat.
 
-Отправляет процесс, которому принадлежит источник (`Worker`):
-- telegram — сборщик Telegram (там живёт сессия Telethon);
-- почтовые ящики — сборщик почты (SMTP).
-WhatsApp и LINE отсюда не отправляются.
+The process that owns the source sends it (`Worker`):
+- telegram: the Telegram collector (the Telethon session lives there);
+- mailboxes: the mail collector (SMTP).
+WhatsApp and LINE are not sent from here.
 """
 import asyncio
 import logging
@@ -19,9 +19,9 @@ log = logging.getLogger("outbox")
 
 DRAFT, CONFIRMED, SENDING, SENT, ERROR, CANCELLED = "draft", "confirmed", "sending", "sent", "error", "cancelled"
 NO_SEND_SOURCES = {"whatsapp", "line"}
-NO_REPLY_KINDS = {"промо", "код"}
+NO_REPLY_KINDS = {"promo", "code"}
 TG_MAX = 4096
-PAUSE_BETWEEN = 3  # секунд между отправками: подряд не шлём
+PAUSE_BETWEEN = 3  # seconds between sends: never send back to back
 
 
 def is_mail_row(row) -> bool:
@@ -30,23 +30,23 @@ def is_mail_row(row) -> bool:
 
 
 def reply_block(row, mail_names: set[str]) -> str | None:
-    """None — на это сообщение можно ответить, иначе причина."""
+    """None if this message can be replied to, otherwise the reason."""
     src = row["source"]
     if src in NO_SEND_SOURCES:
-        return "отправка в WhatsApp и LINE пока не поддерживается"
+        return "sending to WhatsApp and LINE is not supported yet"
     if src == "telegram":
         return None
     if src in mail_names and is_mail_row(row):
         return None
-    return f"источник {src} не поддерживает ответы"
+    return f"source {src} does not support replies"
 
 
 def resolve_target(conn, chat: str, source: str = ""):
-    """Строка messages, на которую отвечать, по колонке «чат» листа «Исходящие».
+    """The messages row to reply to, by the "chat" column of the "Outbox" sheet.
 
-    Понимает: id строки «Входящих» (tg:123:456, gmail-main:1:2), ключ чата (tg:123,
-    gmail-main:адрес), числовой id чата Telegram, адрес почты. Берётся последнее
-    входящее сообщение этого чата.
+    Understands: an "Inbox" row id (tg:123:456, gmail-main:1:2), a chat key (tg:123,
+    gmail-main:address), a numeric Telegram chat id, an email address. The latest
+    incoming message of that chat is used.
     """
     chat = (chat or "").strip()
     source = (source or "").strip()
@@ -76,7 +76,7 @@ def resolve_target(conn, chat: str, source: str = ""):
 
 def create(conn, *, origin: str, target_id: str, source: str, text: str, status: str,
            sheet_id: str | None = None) -> int | None:
-    """Новая запись очереди. None, если такая строка листа уже есть."""
+    """New queue entry. None if this sheet row is already there."""
     cur = conn.execute(
         """INSERT OR IGNORE INTO outbox(origin, sheet_id, target_id, source, text, status, created_at, updated_at)
            VALUES(?,?,?,?,?,?,?,?)""",
@@ -98,11 +98,11 @@ def set_status(conn, oid: int, status: str, result: str | None = None, *, only_f
     return conn.execute(sql, args).rowcount > 0
 
 
-SendFn = Callable[[dict, dict], Awaitable[str]]  # (запись outbox, строка messages) -> что сделано
+SendFn = Callable[[dict, dict], Awaitable[str]]  # (outbox entry, messages row) -> what was done
 
 
 class Worker:
-    """Забирает подтверждённые ответы своих источников и отправляет по одному."""
+    """Takes confirmed replies for its own sources and sends them one by one."""
 
     def __init__(self, pipe, sources: set[str], send_fn: SendFn):
         self.pipe, self.conn = pipe, pipe.conn
@@ -113,14 +113,14 @@ class Worker:
         return f"source IN ({','.join('?' * len(self.sources))})", sorted(self.sources)
 
     def recover(self) -> None:
-        """«sending» после падения: неизвестно, ушло ли — повторно сами не шлём."""
+        """\"sending\" after a crash: unknown whether it went out, so we don't resend on our own."""
         where, args = self._where()
         n = self.conn.execute(
             f"UPDATE outbox SET status=?, result=?, updated_at=?, notified=0 WHERE status=? AND {where}",
-            (ERROR, "отправка прервана перезапуском службы: проверьте вручную, ушло ли сообщение",
+            (ERROR, "sending was interrupted by a service restart: check by hand whether the message went out",
              db.now(), SENDING, *args)).rowcount
         if n:
-            log.warning("Прерванных отправок: %d (помечены ошибкой, повтор только вручную)", n)
+            log.warning("Interrupted sends: %d (marked as error, retry by hand only)", n)
 
     def claim(self):
         where, args = self._where()
@@ -133,7 +133,7 @@ class Worker:
         if not self.sources:
             return
         self.recover()
-        log.info("Очередь ответов: слежу за %s", ", ".join(sorted(self.sources)))
+        log.info("Reply queue: watching %s", ", ".join(sorted(self.sources)))
         while True:
             try:
                 o = self.claim()
@@ -145,22 +145,22 @@ class Worker:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("Ошибка в очереди ответов")
+                log.exception("Reply queue error")
                 await asyncio.sleep(5)
 
     async def process(self, o: dict) -> None:
         target = self.conn.execute("SELECT * FROM messages WHERE id=?", (o["target_id"],)).fetchone()
         if target is None:
-            set_status(self.conn, o["id"], ERROR, "исходное сообщение не найдено в базе (возможно, удалено чисткой)")
+            set_status(self.conn, o["id"], ERROR, "original message not found in the DB (maybe removed by cleanup)")
             return
         target = dict(target)
         if not (o["text"] or "").strip():
-            set_status(self.conn, o["id"], ERROR, "пустой текст")
+            set_status(self.conn, o["id"], ERROR, "empty text")
             return
         try:
             result = await self.send_fn(o, target)
         except Exception as e:
-            log.error("Ответ %s не отправлен: %s: %s", o["id"], type(e).__name__, e)
+            log.error("Reply %s not sent: %s: %s", o["id"], type(e).__name__, e)
             set_status(self.conn, o["id"], ERROR, f"{type(e).__name__}: {str(e)[:300]}")
             actions.record("reply_error", outbox_id=o["id"], source=o["source"], chat=target["chat_key"],
                            to=target["sender"], error=f"{type(e).__name__}: {str(e)[:300]}")
@@ -168,8 +168,8 @@ class Worker:
         set_status(self.conn, o["id"], SENT, result)
         actions.record("reply_sent", outbox_id=o["id"], source=o["source"], chat=target["chat_key"],
                        to=target["sender"], origin=o["origin"], text=o["text"], result=result)
-        log.info("Ответ %s отправлен (%s → %s)", o["id"], o["source"], target["sender"])
+        log.info("Reply %s sent (%s → %s)", o["id"], o["source"], target["sender"])
         try:
             await self.pipe.mark_chat_answered(target["chat_key"], db.now())
         except Exception as e:
-            log.error("Статус «отвечено» не проставился: %s", e)
+            log.error("Status \"answered\" was not set: %s", e)

@@ -1,6 +1,6 @@
-"""Создаёт или проверяет листы «Входящие», «Исходящие», «Обмен», «Контакты».
+"""Creates or checks the sheets "Inbox", "Outbox", "Exchange", "Contacts".
 
-Запуск: .venv/bin/python -m inbox.setup_sheets
+Run: .venv/bin/python -m inbox.setup_sheets
 """
 import sys
 
@@ -11,11 +11,11 @@ def main() -> int:
     try:
         s = Sheets()
     except Exception as e:
-        print(f"Не удалось открыть таблицу: {type(e).__name__}: {e}")
-        print("Проверьте SPREADSHEET_ID в .env, файл ключа и что таблица расшарена на сервисный аккаунт (Редактор).")
+        print(f"Could not open the spreadsheet: {type(e).__name__}: {e}")
+        print("Check SPREADSHEET_ID in .env, the key file, and that the spreadsheet is shared with the service account (Editor).")
         return 1
-    print(f"Таблица: {s.sh.title}")
-    print(f"Сервисный аккаунт: {s.service_email}")
+    print(f"Spreadsheet: {s.sh.title}")
+    print(f"Service account: {s.service_email}")
     for line in s.ensure_schema():
         print(" -", line)
     return 0

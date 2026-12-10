@@ -1,13 +1,14 @@
-"""Одноразовые коды в письмах: распознать письмо и скрыть код.
+"""One-time codes in emails: detect such an email and hide the code.
 
-Код не попадает ни в таблицу, ни в БД, ни к Claude, ни в бот: маскируется сразу
-после разбора письма. Само письмо остаётся в ящике.
+The code never reaches the sheet, the DB, Claude or the bot: it is masked right
+after the email is parsed. The email itself stays in the mailbox.
 """
 import re
 
-MASK = "[код скрыт]"
+MASK = "[code hidden]"
 
-# письмо про код: явные фразы в теме или тексте
+# email about a code: explicit phrases in subject or body.
+# The Russian alternatives match Russian email text; English ones match English text.
 _STRONG = re.compile(
     r"(код\w*\s+(подтвержд|безопасност|доступ|для\s+вход|входа|авторизац|верификац|проверк)"
     r"|одноразов\w*\s+(код|парол)|проверочн\w*\s+код|код\s+из\s+(смс|sms|письма)"
@@ -17,11 +18,11 @@ _STRONG = re.compile(
     r"|(your|ваш)\s+(\w+\s+)?code\s+(is|:)|code\s+to\s+(sign|log|verify|confirm)|use\s+(this\s+|the\s+)?code\b"
     r"|подтвердите\s+(вход|адрес|почту|e-?mail)|confirm\s+your\s+(email|sign|login|account))",
     re.I)
-# слабые признаки: «код»/«code»/«PIN» в теме
-_WEAK_SUBJECT = re.compile(r"\b(код|code|pin|пин)\b", re.I)
+# weak signs: "code"/"PIN" in the subject (Russian and English words)
+_WEAK_SUBJECT = re.compile(r"\b(код|code|pin|пин)\b", re.I)  # matches Russian and English subjects
 
-# кандидаты в коды: 4–8 цифр (можно группами через пробел/дефис), с префиксом вида G-,
-# или 6–8 символов из заглавных букв и цифр, где цифр хотя бы две
+# code candidates: 4–8 digits (may be grouped with space/hyphen), with a prefix like G-,
+# or 6–8 uppercase letters and digits with at least two digits
 _CODE = re.compile(
     r"(?<![\w/@.#:=%-])"
     r"(?:[A-Z]{1,3}-)?(?:\d{4,8}|\d{3}[ -]\d{3}|\d{2}[ -]\d{2}[ -]\d{2}|\d{4}[ -]\d{4})"

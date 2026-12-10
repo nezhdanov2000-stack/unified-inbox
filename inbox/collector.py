@@ -1,14 +1,14 @@
-"""Сборщик Telegram (Telethon, личный аккаунт).
+"""Telegram collector (Telethon, personal account).
 
-Только личные чаты: группы, каналы, боты и служебный 777000 игнорируются.
-Сообщение сразу пишется во «Входящие», медиа скачивается в data/media/,
-голос и видео расшифровываются, дальше общий конвейер (pipeline.py):
-debounce → claude -p → уведомление.
+Personal chats only: groups, channels, bots and the service account 777000 are ignored.
+A message is written to "Inbox" right away, media is downloaded to data/media/,
+voice and video are transcribed, then the shared pipeline (pipeline.py) runs:
+debounce → claude -p → notification.
 
-Сам ничего не отправляет. Исключение — ответы, которые Глеб подтвердил в боте
-или в листе «Исходящие» (очередь outbox, см. outbox.py): их этот процесс отправляет
-в тот же личный чат, потому что сессия Telethon есть только у него.
-Запуск: .venv/bin/python -m inbox.collector
+It sends nothing on its own. The exception is replies Gleb confirmed in the bot
+or in the "Outbox" sheet (outbox queue, see outbox.py): this process sends them
+to the same personal chat, because only it has the Telethon session.
+Run: .venv/bin/python -m inbox.collector
 """
 import asyncio
 import logging
@@ -46,7 +46,7 @@ class Collector:
         self.conn = self.pipe.conn
 
     async def on_message(self, msg) -> bool:
-        """True, если сообщение новое и принято в работу."""
+        """True if the message is new and was taken for processing."""
         if not msg.is_private or msg.out:
             return False
         chat_id = msg.chat_id
@@ -62,7 +62,7 @@ class Collector:
         kind, desc = media.classify(msg)
         placeholder = desc
         if kind in ("voice", "video", "video_note", "photo", "image", "document") and not desc:
-            placeholder = f"[{kind}, обрабатывается]"
+            placeholder = f"[{kind}, processing]"
         chat_key = f"tg:{chat_id}"
         with db.tx(self.conn):
             last = int(db.kv_get(self.conn, "tg_last_msg_id", 0))
@@ -70,12 +70,12 @@ class Collector:
                 db.kv_set(self.conn, "tg_last_msg_id", msg.id)
 
         if kind:
-            self.pipe.begin_processing(chat_key)  # оценка подождёт расшифровку
+            self.pipe.begin_processing(chat_key)  # evaluation waits for the transcript
         try:
             await self.pipe.ingest(Incoming(
                 id=key, source=SOURCE, chat_key=chat_key, chat_id=chat_id, msg_id=msg.id,
                 sender=sender_name(sender), text=msg.message or "", ts=int(msg.date.timestamp()),
-                kind="личное", media_kind=kind, media_text=placeholder,
+                kind="personal", media_kind=kind, media_text=placeholder,
             ))
             if kind:
                 res = await media.process(self.client, msg)
@@ -91,20 +91,20 @@ class Collector:
         msgs = await self.client.get_messages(chat_id, limit=8, max_id=rows[0]["msg_id"])
         lines = []
         for m in reversed(msgs):
-            who = "Глеб" if m.out else "Собеседник"
-            body = (m.message or "").strip() or f"[{media.classify(m)[0] or 'вложение'}]"
+            who = "Gleb" if m.out else "Other person"
+            body = (m.message or "").strip() or f"[{media.classify(m)[0] or 'attachment'}]"
             lines.append(f"- [{m.date.astimezone():%d.%m %H:%M}] {who}: {body[:400]}")
         return lines
 
     async def catch_up(self) -> None:
-        """Сообщения, пришедшие пока сервис был выключен. Старее сохранённого ID — не трогаем."""
+        """Messages that came while the service was off. Anything older than the saved ID is left alone."""
         last = int(db.kv_get(self.conn, "tg_last_msg_id", 0))
         dialogs = await self.client.get_dialogs(limit=100)
         users = [d for d in dialogs if d.is_user]
         top = max((d.message.id for d in users if d.message), default=0)
         if not last:
             db.kv_set(self.conn, "tg_last_msg_id", top)
-            log.info("Первый запуск: старые сообщения пропускаю, отсчёт с ID %s", top)
+            log.info("First run: skipping old messages, starting from ID %s", top)
             return
         n = 0
         for d in users:
@@ -113,56 +113,56 @@ class Collector:
             async for m in self.client.iter_messages(d.entity, min_id=last, reverse=True):
                 if not m.out and await self.on_message(m):
                     n += 1
-        log.info("Догоняю пропущенное: %d сообщ.", n)
+        log.info("Catching up on missed messages: %d", n)
 
     async def on_outgoing(self, msg) -> None:
-        """Глеб написал в личный чат (с любого устройства): входящие до этого — «отвечено»."""
+        """Gleb wrote in a personal chat (from any device): earlier incoming messages become "answered"."""
         if not msg.is_private or msg.chat_id in config.IGNORE_CHAT_IDS:
             return
         await self.pipe.mark_chat_answered(f"tg:{msg.chat_id}", int(msg.date.timestamp()))
 
     async def catch_up_answers(self) -> None:
-        """Ответы, отправленные, пока сервис был выключен."""
+        """Replies sent while the service was off."""
         chats = [r[0] for r in self.conn.execute(
-            "SELECT DISTINCT chat_id FROM messages WHERE source=? AND status NOT IN ('отвечено')", (SOURCE,))]
+            "SELECT DISTINCT chat_id FROM messages WHERE source=? AND status NOT IN ('answered')", (SOURCE,))]
         n = 0
         for chat_id in chats:
             try:
                 last = await self.client.get_messages(chat_id, limit=1, from_user="me")
             except Exception as e:
-                log.warning("Не проверить ответы в чате %s: %s", chat_id, e)
+                log.warning("Could not check replies in chat %s: %s", chat_id, e)
                 continue
             if last:
                 n += len(await self.pipe.mark_chat_answered(f"tg:{chat_id}", int(last[0].date.timestamp())))
         if n:
-            log.info("Догоняю ответы: отмечено «отвечено» %d", n)
+            log.info("Catching up on replies: marked \"answered\" %d", n)
 
     async def send_reply(self, o: dict, target: dict) -> str:
-        """Подтверждённый ответ в тот же личный чат (только туда, откуда пришло сообщение)."""
+        """Confirmed reply to the same personal chat (only where the message came from)."""
         text = o["text"]
         if len(text) > outbox.TG_MAX:
-            raise ValueError(f"текст длиннее {outbox.TG_MAX} символов")
+            raise ValueError(f"text is longer than {outbox.TG_MAX} characters")
         chat_id = target["chat_id"]
         try:
             entity = await self.client.get_input_entity(chat_id)
         except ValueError:
-            await self.client.get_dialogs(limit=200)  # подтянуть access_hash чата в кэш сессии
+            await self.client.get_dialogs(limit=200)  # load the chat access_hash into the session cache
             entity = await self.client.get_input_entity(chat_id)
-        try:  # как человек: сначала прочитать
+        try:  # like a human: read first
             await self.client.send_read_acknowledge(entity, max_id=target["msg_id"])
         except Exception as e:
-            log.warning("Не отметилось прочитанным перед ответом: %s", e)
+            log.warning("Could not mark as read before replying: %s", e)
         m = await self.client.send_message(entity, text, link_preview=False)
-        return f"отправлено в Telegram ({target['sender']}), сообщение {m.id}"
+        return f"sent to Telegram ({target['sender']}), message {m.id}"
 
     async def run(self) -> None:
         await self.client.connect()
         if not await self.client.is_user_authorized():
-            log.error("Сессия Telegram не авторизована. Запустите: .venv/bin/python -m inbox.tg_login")
+            log.error("Telegram session is not authorized. Run: .venv/bin/python -m inbox.tg_login")
             sys.exit(2)
         me = await self.client.get_me()
         db.kv_set(self.conn, "tg_owner_id", me.id)
-        log.info("Telegram: вошёл как id=%s", me.id)
+        log.info("Telegram: logged in as id=%s", me.id)
         await self.pipe._sheets()
 
         @self.client.on(events.NewMessage(incoming=True))
@@ -170,21 +170,21 @@ class Collector:
             try:
                 await self.on_message(event.message)
             except Exception:
-                log.exception("Ошибка обработки сообщения")
+                log.exception("Message processing error")
 
         @self.client.on(events.NewMessage(outgoing=True))
         async def out_handler(event):
             try:
                 await self.on_outgoing(event.message)
             except Exception:
-                log.exception("Ошибка обработки исходящего")
+                log.exception("Outgoing message processing error")
 
         await self.catch_up()
         await self.catch_up_answers()
         asyncio.create_task(self.pipe.retry_loop())
         asyncio.create_task(outbox.Worker(self.pipe, {SOURCE}, self.send_reply).run())
         self.pipe.resume()
-        log.info("Сборщик запущен, жду сообщений")
+        log.info("Collector started, waiting for messages")
         await self.client.run_until_disconnected()
 
 
@@ -197,7 +197,7 @@ def setup_logging():
 def main():
     setup_logging()
     if not config.TG_API_ID or not config.TG_API_HASH:
-        log.error("TG_API_ID / TG_API_HASH не заданы в .env")
+        log.error("TG_API_ID / TG_API_HASH are not set in .env")
         sys.exit(2)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

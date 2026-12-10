@@ -1,9 +1,9 @@
-"""Разовые исправления уже записанных писем. Каждое выполняется один раз (флаг в kv).
+"""One-off fixes of emails already stored. Each runs once (flag in kv).
 
-- mail_tz: время писем было сдвинуто на смещение пояса сервера (+7 ч): INTERNALDATE
-  в местном времени считался UTC. Вычитаем смещение, обновляем «время» в таблице.
-- mail_otp: в письмах с одноразовыми кодами код скрывается в БД, в таблице и
-  в уже отправленных сообщениях бота; картинки таких писем удаляются.
+- mail_tz: email times were shifted by the server time zone offset (+7 h): INTERNALDATE
+  in local time was treated as UTC. Subtract the offset and update "time" in the sheet.
+- mail_otp: in emails with one-time codes, the code is hidden in the DB, in the sheet and
+  in bot messages already sent; images of such emails are deleted.
 """
 import json
 import logging
@@ -29,10 +29,10 @@ async def fix_times(pipe: Pipeline, sources: set[str]) -> None:
     with db.tx(conn):
         rows = conn.execute(f"SELECT id, ts FROM messages WHERE source IN ({q})", tuple(sources)).fetchall()
         for r in rows:
-            # сдвиг был на смещение пояса в момент письма: ts_wrong = ts_true + offset
+            # the shift was the zone offset at the email's time: ts_wrong = ts_true + offset
             conn.execute("UPDATE messages SET ts=? WHERE id=?", (r["ts"] - _local_offset(r["ts"]), r["id"]))
         db.kv_set(conn, "fix:mail_tz", db.now())
-    log.info("Время писем исправлено: %d строк", len(rows))
+    log.info("Email times fixed: %d rows", len(rows))
     await pipe.sync_rows([r["id"] for r in rows], only={"time"})
 
 
@@ -41,9 +41,9 @@ async def _edit_bot(bot_ids: list[int], body: str, state: str, notif_id: int) ->
     if not (config.BOT_TOKEN and owner and bot_ids):
         return
     if state in ("pending", "active"):
-        markup = {"inline_keyboard": [[{"text": "✅ Прочитал", "callback_data": f"ack:{notif_id}"}]]}
+        markup = {"inline_keyboard": [[{"text": "✅ Read", "callback_data": f"ack:{notif_id}"}]]}
     else:
-        markup = {"inline_keyboard": [[{"text": "✓ Прочитано", "callback_data": "noop"}]]}
+        markup = {"inline_keyboard": [[{"text": "✓ Read", "callback_data": "noop"}]]}
     url = f"https://api.telegram.org/bot{config.BOT_TOKEN}/editMessageText"
     async with httpx.AsyncClient(timeout=20) as http:
         for mid in bot_ids:
@@ -51,7 +51,7 @@ async def _edit_bot(bot_ids: list[int], body: str, state: str, notif_id: int) ->
                 await http.post(url, json={"chat_id": owner, "message_id": mid, "text": body[:4000],
                                            "disable_web_page_preview": True, "reply_markup": markup})
             except httpx.HTTPError as e:
-                log.warning("Не отредактировалось сообщение бота: %s", type(e).__name__)
+                log.warning("Could not edit bot message: %s", type(e).__name__)
 
 
 async def mask_codes(pipe: Pipeline, sources: set[str]) -> None:
@@ -63,7 +63,7 @@ async def mask_codes(pipe: Pipeline, sources: set[str]) -> None:
     for r in conn.execute(f"SELECT * FROM messages WHERE source IN ({q})", tuple(sources)).fetchall():
         text = r["text"] or ""
         head, _, body = text.partition("\n")
-        subject = head.removeprefix("Тема: ")
+        subject = head.removeprefix("Тема: ").removeprefix("Subject: ")  # old rows have the Russian prefix
         if otp.is_otp(subject, body.lstrip("\n")):
             found.append(r)
     ids = [r["id"] for r in found]
@@ -79,7 +79,7 @@ async def mask_codes(pipe: Pipeline, sources: set[str]) -> None:
                     if f is not None and f.exists():
                         f.unlink()
             conn.execute(
-                """UPDATE messages SET text=?, summary=?, reason=?, draft=?, kind='код', meta=?,
+                """UPDATE messages SET text=?, summary=?, reason=?, draft=?, kind='code', meta=?,
                    media_path=NULL, frames='[]' WHERE id=?""",
                 (otp.mask(r["text"]), otp.mask(r["summary"]), otp.mask(r["reason"]), otp.mask(r["draft"]),
                  json.dumps(meta, ensure_ascii=False), r["id"]))
@@ -89,7 +89,7 @@ async def mask_codes(pipe: Pipeline, sources: set[str]) -> None:
                 conn.execute("UPDATE notifications SET body=? WHERE id=?", (body, n["id"]))
                 edits.append((db.loads(n["bot_msg_ids"], []), body, n["state"], n["id"]))
         db.kv_set(conn, "fix:mail_otp", db.now())
-    log.info("Коды скрыты в %d письмах, сообщений бота к правке: %d", len(ids), sum(len(e[0]) for e in edits))
+    log.info("Codes hidden in %d emails, bot messages to edit: %d", len(ids), sum(len(e[0]) for e in edits))
     if ids:
         await pipe.sync_rows(ids, only={"text", "summary", "reason", "draft", "kind", "media"})
     for e in edits:
@@ -101,4 +101,4 @@ async def run(pipe: Pipeline, sources: set[str]) -> None:
         try:
             await fn(pipe, sources)
         except Exception:
-            log.exception("Миграция %s не удалась", fn.__name__)
+            log.exception("Migration %s failed", fn.__name__)

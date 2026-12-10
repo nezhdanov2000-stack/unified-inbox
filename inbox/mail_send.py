@@ -1,13 +1,13 @@
-"""Ответ на письмо: SMTP того ящика, куда оно пришло.
+"""Reply to an email: via SMTP of the mailbox it came to.
 
-- Кому: Reply-To или From исходного письма (только отправителю, без «ответить всем»).
-- Тема «Re: …», заголовки In-Reply-To и References — ответ встаёт в ту же цепочку.
-- Копия в «Отправленные»: Gmail кладёт её сам; для остальных проверяем по Message-ID
-  и, если её нет, добавляем через IMAP APPEND.
-- Письма, пересланные из Outlook/Exchange (Resent-From, X-MS-Exchange-Inbox-Rules-Loop),
-  помечаются предупреждением: ответ уйдёт с адреса этого ящика, а не с адреса Outlook.
+- To: Reply-To or From of the original email (sender only, no "reply all").
+- Subject "Re: …", In-Reply-To and References headers: the reply joins the same thread.
+- Copy in Sent: Gmail stores it itself; for the others we check by Message-ID
+  and, if it is missing, add it via IMAP APPEND.
+- Emails forwarded from Outlook/Exchange (Resent-From, X-MS-Exchange-Inbox-Rules-Loop)
+  get a warning: the reply goes from this mailbox's address, not from the Outlook address.
 
-Всё синхронное, из asyncio вызывается через to_thread.
+Everything is synchronous; called from asyncio via to_thread.
 """
 import email
 import logging
@@ -51,7 +51,7 @@ def _imap(acc: Account) -> IMAPClient:
 
 
 def _original_headers(acc: Account, meta: dict):
-    """Заголовки исходного письма из ящика (по UID, иначе по Message-ID). None, если не нашли."""
+    """Headers of the original email from the mailbox (by UID, else by Message-ID). None if not found."""
     with _imap(acc) as c:
         info = c.select_folder(meta.get("folder") or acc.folder, readonly=True)
         uid = None
@@ -78,7 +78,7 @@ def _addr_list(h, *names) -> list[tuple[str, str]]:
 
 
 def plan(acc: Account, row: dict) -> ReplyPlan:
-    """Кому, тема, заголовки цепочки и предупреждения. Ходит в IMAP за заголовками оригинала."""
+    """Recipient, subject, thread headers and warnings. Fetches the original headers over IMAP."""
     meta = db.loads(row.get("meta"), {}) or {}
     warnings: list[str] = []
     me = acc.user.lower()
@@ -86,9 +86,9 @@ def plan(acc: Account, row: dict) -> ReplyPlan:
     try:
         h = _original_headers(acc, meta)
     except Exception as e:
-        warnings.append(f"Не удалось прочитать оригинал из ящика ({type(e).__name__}): цепочка по Message-ID из базы.")
+        warnings.append(f"Could not read the original from the mailbox ({type(e).__name__}): threading by Message-ID from the DB.")
     if h is None and not warnings:
-        warnings.append("Оригинал письма в ящике не найден: цепочка только по Message-ID из базы.")
+        warnings.append("Original email not found in the mailbox: threading only by Message-ID from the DB.")
 
     subject = meta.get("subject") or ""
     msgid = meta.get("message_id") or ""
@@ -102,29 +102,29 @@ def plan(acc: Account, row: dict) -> ReplyPlan:
         reply_to = _addr_list(h, "Reply-To") or _addr_list(h, "From")
         if reply_to:
             to_name, to_addr = reply_to[0]
-        # имя Глеба так, как его записал отправитель (если письмо было адресовано этому ящику)
+        # Gleb's name as the sender wrote it (if the email was addressed to this mailbox)
         for nm, ad in _addr_list(h, "To", "Cc"):
             if ad == me and nm:
                 from_name = nm
         resent = _addr_list(h, "X-MS-Exchange-Inbox-Rules-Loop", "Resent-From")
         resent = [ad for _, ad in resent if ad != me]
         if resent:
-            warnings.append(f"Письмо переслано из Outlook ({resent[0]}): ответ уйдёт с {acc.name} ({acc.user}), "
-                            f"а не с {resent[0]}.")
+            warnings.append(f"Email forwarded from Outlook ({resent[0]}): the reply will go from {acc.name} ({acc.user}), "
+                            f"not from {resent[0]}.")
         else:
             rcpt = [ad for _, ad in _addr_list(h, "To", "Cc")]
             if rcpt and me not in rcpt:
-                warnings.append(f"Письмо было адресовано {', '.join(rcpt[:2])}: ответ уйдёт с {acc.user}.")
+                warnings.append(f"The email was addressed to {', '.join(rcpt[:2])}: the reply will go from {acc.user}.")
     if not to_addr or "@" not in to_addr:
-        raise ValueError("не найден адрес отправителя исходного письма")
+        raise ValueError("sender address of the original email not found")
     if to_addr == me:
-        warnings.append("Это письмо от вас самих: ответ уйдёт на ваш же адрес.")
+        warnings.append("This email is from you: the reply will go to your own address.")
     if any(x in to_addr.split("@")[0] for x in ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")):
-        warnings.append(f"Адрес {to_addr} похож на no-reply: ответ, скорее всего, никто не прочитает.")
+        warnings.append(f"Address {to_addr} looks like no-reply: most likely nobody will read the reply.")
     if not acc.smtp_host:
-        warnings.append(f"Для {acc.name} не задан SMTP ({acc.name.upper().replace('-', '_')}_SMTP_HOST): отправить не получится.")
-    subj = subject.strip() or "(без темы)"
-    if not subj.lower().startswith(("re:", "re[", "ответ:")):
+        warnings.append(f"SMTP is not set for {acc.name} ({acc.name.upper().replace('-', '_')}_SMTP_HOST): sending will fail.")
+    subj = subject.strip() or "(no subject)"
+    if not subj.lower().startswith(("re:", "re[", "ответ:")):  # matches Russian and English reply prefixes
         subj = "Re: " + subj
     if msgid and msgid not in refs.split():
         refs = (refs + " " + msgid).strip()
@@ -134,7 +134,7 @@ def plan(acc: Account, row: dict) -> ReplyPlan:
 
 def preview_lines(acc: Account, p: ReplyPlan) -> list[str]:
     to = f"{p.to_name} <{p.to_addr}>" if p.to_name else p.to_addr
-    lines = [f"Кому: {to}", f"С ящика: {acc.name} ({p.from_addr})", f"Тема: {p.subject}"]
+    lines = [f"To: {to}", f"From mailbox: {acc.name} ({p.from_addr})", f"Subject: {p.subject}"]
     lines += [f"⚠️ {w}" for w in p.warnings]
     return lines
 
@@ -168,36 +168,36 @@ def _smtp_send(acc: Account, m: EmailMessage) -> None:
 
 
 def _ensure_sent_copy(acc: Account, m: EmailMessage) -> str:
-    """Копия в «Отправленные», если сервер не положил её сам."""
+    """Copy to Sent if the server did not store it itself."""
     if acc.is_gmail:
-        return "копию в «Отправленные» положил Gmail"
+        return "Gmail stored the copy in Sent"
     with _imap(acc) as c:
         folder = acc.sent_folder or c.find_special_folder(SENT_FOLDER)
         if not folder:
-            return "папка «Отправленные» не найдена, копия не сохранена"
+            return "Sent folder not found, copy not saved"
         c.select_folder(folder, readonly=True)
         for _ in range(3):
             if c.search(["HEADER", "Message-ID", m["Message-ID"]]):
-                return f"копия уже в «{folder}»"
+                return f"copy already in \"{folder}\""
             time.sleep(2)
         c.append(folder, m.as_bytes(policy=policy.SMTP), flags=[b"\\Seen"])
-        return f"копия добавлена в «{folder}»"
+        return f"copy added to \"{folder}\""
 
 
 def send(acc: Account, row: dict, text: str) -> str:
-    """Отправляет ответ. Исключение — письмо НЕ ушло. Строка — что сделано."""
+    """Sends the reply. An exception means the email was NOT sent. Returns what was done."""
     if not acc.smtp_host:
-        raise RuntimeError(f"для {acc.name} не задан SMTP-сервер")
+        raise RuntimeError(f"SMTP server is not set for {acc.name}")
     p = plan(acc, row)
     m = build(acc, p, text)
     _smtp_send(acc, m)
-    log.info("Ответ ушёл с %s на %s (тема: %s)", acc.name, p.to_addr, p.subject)
-    note = f"письмо отправлено на {p.to_addr}"
+    log.info("Reply sent from %s to %s (subject: %s)", acc.name, p.to_addr, p.subject)
+    note = f"email sent to {p.to_addr}"
     try:
         note += "; " + _ensure_sent_copy(acc, m)
-    except Exception as e:  # письмо уже ушло — это не ошибка отправки
-        log.warning("Копия в «Отправленные» не сохранилась: %s", e)
-        note += f"; копия в «Отправленные» не сохранилась ({type(e).__name__})"
+    except Exception as e:  # the email is already sent: this is not a sending error
+        log.warning("Copy to Sent was not saved: %s", e)
+        note += f"; copy to Sent was not saved ({type(e).__name__})"
     if p.warnings:
         note += "; " + " ".join(p.warnings)
     return note

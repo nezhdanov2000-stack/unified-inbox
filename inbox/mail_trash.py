@@ -1,8 +1,8 @@
-"""Письмо в «Корзину» ящика (только по подтверждению Глеба в панели бота).
+"""Moves an email to the mailbox Trash (only after Gleb confirms it in the bot panel).
 
-Навсегда ничего не удаляется: письмо перемещается в папку с атрибутом \\Trash
-(Gmail: «[Gmail]/Корзина», Mail.ru: «Корзина», iCloud: «Deleted Messages»),
-откуда его можно вернуть. Синхронное, из asyncio через to_thread.
+Nothing is deleted for good: the email is moved to the folder with the \\Trash attribute
+(Gmail: "[Gmail]/Trash" or its localized name, Mail.ru: its Trash folder, iCloud: "Deleted Messages"),
+where it can be restored from. Synchronous; called from asyncio via to_thread.
 """
 import logging
 
@@ -17,15 +17,15 @@ log = logging.getLogger("mail.trash")
 
 
 def move_to_trash(acc: Account, row: dict) -> str:
-    """Перемещает письмо. Исключение — письмо осталось на месте. Строка — куда переместили."""
+    """Moves the email. An exception means it stayed in place. Returns where it was moved."""
     meta = db.loads(row.get("meta"), {}) or {}
     with IMAPClient(acc.host, port=acc.port, ssl=True, timeout=TIMEOUT) as c:
         c.login(acc.user, acc.password)
         trash = c.find_special_folder(TRASH)
         if not trash:
-            raise RuntimeError("в ящике не найдена папка «Корзина»")
+            raise RuntimeError("Trash folder not found in the mailbox")
         folder = meta.get("folder") or acc.folder
-        info = c.select_folder(folder)  # на запись: письмо уходит из этой папки
+        info = c.select_folder(folder)  # read-write: the email leaves this folder
         uid = None
         if meta.get("uid") and str(info[b"UIDVALIDITY"]) == str(meta.get("uidvalidity")):
             if c.search(["UID", str(meta["uid"])]):
@@ -34,13 +34,13 @@ def move_to_trash(acc: Account, row: dict) -> str:
             found = c.search(["HEADER", "Message-ID", meta["message_id"]])
             uid = found[-1] if found else None
         if uid is None:
-            raise RuntimeError(f"письмо не найдено в «{folder}» (уже перемещено или удалено?)")
+            raise RuntimeError(f"email not found in \"{folder}\" (already moved or deleted?)")
         if c.has_capability("MOVE"):
             c.move([uid], trash)
-        else:  # копия в корзину + пометка; expunge только этого письма, чужие \Deleted не трогаем
+        else:  # copy to trash + flag; expunge only this email, leave other \Deleted ones alone
             c.copy([uid], trash)
             c.delete_messages([uid])
             if c.has_capability("UIDPLUS"):
                 c.uid_expunge([uid])
-    log.info("Письмо %s перемещено в «%s» (%s)", row["id"], trash, acc.name)
+    log.info("Email %s moved to \"%s\" (%s)", row["id"], trash, acc.name)
     return trash

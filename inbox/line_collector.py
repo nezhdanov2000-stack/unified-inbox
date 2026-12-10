@@ -1,32 +1,32 @@
-"""Сборщик LINE: официальное расширение LINE в настоящем Google Chrome.
+"""LINE collector: the official LINE extension in a real Google Chrome.
 
-Только чтение и только СПИСОК чатов: имя, превью последнего сообщения, время,
-счётчик непрочитанных. Чаты не открываются, ничего не нажимается и не вводится,
-поэтому отправители не получают «прочитано». Ничего не отправляется.
+Read-only, and only the chat LIST: name, preview of the last message, time,
+unread counter. Chats are never opened, nothing is clicked or typed,
+so senders do not get "read" receipts. Nothing is sent.
 
-Личные чаты обрабатываются все, группы — только из LINE_GROUPS (по названию).
-Новое сообщение = вырос счётчик непрочитанных или поменялось превью при
-ненулевом счётчике. Видно только последнее сообщение чата: если их пришло
-несколько, в строку попадает последнее и пометка «+N». Если превью поменялось,
-а непрочитанных 0, значит Глеб ответил с телефона: входящие этого чата → «отвечено».
+All personal chats are processed; groups only if listed in LINE_GROUPS (by name).
+New message = the unread counter went up, or the preview changed while the
+counter is non-zero. Only the last message of a chat is visible: if several
+arrived, the row gets the last one plus a "+N" note. If the preview changed
+and unread is 0, Gleb replied from his phone: that chat's inbox rows -> "answered".
 
-Изменения ловит MutationObserver на странице расширения (+ страховочный опрос
-раз в LINE_SCAN_SECONDS). Дальше общий конвейер: «Входящие» (источник «line») →
-debounce → claude -p → уведомление.
+Changes are caught by a MutationObserver on the extension page (+ a safety poll
+every LINE_SCAN_SECONDS). Then the shared pipeline: "Inbox" (source "line") ->
+debounce -> claude -p -> notification.
 
-Если LINE показывает экран входа (разлогинил), служба останавливается, шлёт
-сообщение в бот и выходит с кодом 2 (systemd не перезапускает).
+If LINE shows the login screen (logged out), the service stops, sends a
+message to the bot and exits with code 2 (systemd does not restart it).
 
-Chrome работает отдельно (служба inbox-line-chrome, режим --chrome): LINE для Chrome
-теряет вход при закрытии браузера, поэтому браузер живёт постоянно, а сборщик только
-подключается к нему по CDP (127.0.0.1:LINE_CDP_PORT) и может перезапускаться.
+Chrome runs separately (service inbox-line-chrome, --chrome mode): LINE for Chrome
+loses the login when the browser closes, so the browser runs all the time, and the
+collector only connects to it over CDP (127.0.0.1:LINE_CDP_PORT) and can restart freely.
 
-Режимы:
-  --chrome  для службы inbox-line-chrome: обычный Chrome с профилем secrets/line-profile.
-  --setup   открыть это окно (запустить службу): поставить расширение и войти по QR.
-  --probe   открыть страницу расширения и показать, что видно сборщику
-            (структуру и количество; имена и тексты обрезаны). Для сверки селекторов.
-  (без ключей) служба inbox-line.
+Modes:
+  --chrome  for the inbox-line-chrome service: regular Chrome with the secrets/line-profile profile.
+  --setup   open that window (start the service): install the extension and log in with QR.
+  --probe   open the extension page and show what the collector sees
+            (structure and counts; names and texts are cut). For checking selectors.
+  (no flags) the inbox-line service.
 """
 import argparse
 import asyncio
@@ -50,14 +50,14 @@ log = logging.getLogger("line")
 
 SOURCE = "line"
 STORE_URL = f"https://chromewebstore.google.com/detail/line/{config.LINE_EXTENSION_ID}"
-# экран входа должен продержаться столько, чтобы не принять за выход перезагрузку страницы
+# the login screen must stay this long, so a page reload is not taken for a logout
 LOGIN_CONFIRM_SECONDS = 60
-NO_LIST_LIMIT = 5 * 60          # ни списка, ни экрана входа столько времени — тоже стоп
+NO_LIST_LIMIT = 5 * 60          # no list and no login screen for this long — stop too
 CHAT_LOG_DAYS = 30
 
 CHATS_ROUTE = os.getenv("LINE_CHATS_ROUTE", "").strip() or "#/chats"
-# basic: ключ шифрования cookie не в связке ключей GNOME. Связка после перезагрузки
-# может быть заперта, и служба тогда не смогла бы прочитать сессию.
+# basic: the cookie encryption key is not in the GNOME keyring. After a reboot the keyring
+# may be locked, and then the service could not read the session.
 CHROME_ARGS = ["--password-store=basic", "--no-first-run", "--no-default-browser-check"]
 
 
@@ -65,15 +65,15 @@ def _sel(name: str, default: str) -> str:
     return os.getenv(f"LINE_SEL_{name}", "").strip() or default
 
 
-# Селекторы DOM расширения (сверены с LINE для Chrome, декабрь 2026). Классы — CSS-модули
-# вида chatlistItem-module__title_box__aDNJD: хэш на конце меняется от версии к версии,
-# поэтому ищем по подстроке без него. Поменяется разметка — --probe и LINE_SEL_* в .env.
+# Extension DOM selectors (checked against LINE for Chrome, December 2026). Classes are CSS modules
+# like chatlistItem-module__title_box__aDNJD: the hash at the end changes between versions,
+# so we match a substring without it. If the markup changes, use --probe and LINE_SEL_* in .env.
 #   div.chatlist_item
 #     div.info
-#       strong.title_box > span.text (имя), span.member_count «(41)» — только у групп
+#       strong.title_box > span.text (name), span.member_count "(41)" — groups only
 #       time.date
-#       div.description > p.text (превью)
-#       span.message_count «1» — непрочитанные
+#       div.description > p.text (preview)
+#       span.message_count "1" — unread
 SELECTORS = {
     "item": _sel("ITEM", '[class*="chatlistItem-module__chatlist_item"]'),
     "name": _sel("NAME", '[class*="chatlistItem-module__title_box"] [class*="chatlistItem-module__text"]'),
@@ -83,7 +83,7 @@ SELECTORS = {
     "group": _sel("GROUP", '[class*="chatlistItem-module__member_count"]'),
     "list": _sel("LIST", '[class*="chatlist-module__chatlist"]'),
     "login": _sel("LOGIN", '[class*="loginPage-module"], [class*="loginQr-module"], [class*="loginForm-module"]'),
-    # открыт чат: в правой панели поле ввода (пустая панель — chatroom start_chat_box без него)
+    # a chat is open: the right panel has an input field (an empty panel is chatroom start_chat_box without it)
     "room": _sel("ROOM", '[class*="chatroom-module"] textarea, [class*="chatroom-module"] [contenteditable="true"]'),
 }
 
@@ -91,8 +91,8 @@ EXTRACT_JS = r"""
 (sel) => {
   const one = (root, s) => { if (!s) return null; try { return root.querySelector(s) } catch { return null } };
   const all = s => { try { return [...document.querySelectorAll(s)] } catch { return [] } };
-  // самый вложенный подходящий элемент: по подстроке класса «title» подходит и обёртка
-  // «title_box» (имя + время), а нужен сам заголовок
+  // the deepest matching element: the "title" class substring also matches the wrapper
+  // "title_box" (name + time), but we need the title itself
   const leaf = (root, s) => {
     if (!s) return null;
     try { return [...root.querySelectorAll(s)].find(e => !e.querySelector(s)) || null } catch { return null }
@@ -130,7 +130,7 @@ OBSERVER_JS = r"""
 }
 """
 
-GROUP_COUNT = re.compile(r"\s*\((\d+)\)\s*$")   # «Семья (5)»: у групп в списке число участников
+GROUP_COUNT = re.compile(r"\s*\((\d+)\)\s*$")   # "Family (5)": groups show the member count in the list
 
 
 def split_group(name: str) -> tuple[str, bool]:
@@ -139,9 +139,9 @@ def split_group(name: str) -> tuple[str, bool]:
 
 
 def short(s: str, n: int = 2) -> str:
-    """Для --probe: не показывать чужие имена и тексты целиком."""
+    """For --probe: do not show other people's names and texts in full."""
     s = (s or "").replace("\n", " ")
-    return f"«{s[:n]}…» ({len(s)} симв.)" if s else "—"
+    return f"\"{s[:n]}…\" ({len(s)} chars)" if s else "—"
 
 
 def chrome_bin() -> str | None:
@@ -165,7 +165,7 @@ def profile_in_use() -> bool:
 
 
 def installed_extensions() -> list[tuple[str, str]]:
-    """(id, имя) всех расширений профиля — чтобы найти LINE, если его ID другой."""
+    """(id, name) of all extensions in the profile — to find LINE if its ID is different."""
     out = []
     for prof in ("Default", "Profile 1"):
         base = config.LINE_PROFILE_DIR / prof / "Extensions"
@@ -195,28 +195,28 @@ def extension_installed() -> bool:
 
 # ---------------------------------------------------------------- setup
 def setup() -> int:
-    """Открыть окно Chrome с LINE (служба inbox-line-chrome) для установки расширения и входа."""
+    """Open the Chrome window with LINE (inbox-line-chrome service) to install the extension and log in."""
     if not chrome_bin():
-        print("Google Chrome не установлен. См. README, раздел LINE.")
+        print("Google Chrome is not installed. See README, LINE section.")
         return 2
     r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "inbox-line-chrome"])
     if r.returncode != 0:
         subprocess.run(["systemctl", "--user", "start", "inbox-line-chrome"], check=False)
     if extension_installed():
-        print("Окно Chrome с LINE открыто (служба inbox-line-chrome).\n"
-              "Если там экран входа — отсканируйте QR с iPhone. Окно не закрывайте: "
-              "закрытие Chrome = выход из LINE.\n"
-              "Потом: systemctl --user start inbox-line")
+        print("Chrome window with LINE is open (inbox-line-chrome service).\n"
+              "If it shows the login screen, scan the QR code with the iPhone. Do not close the window: "
+              "closing Chrome = logging out of LINE.\n"
+              "Then: systemctl --user start inbox-line")
     else:
-        print("Окно Chrome открыто на странице LINE в Chrome Web Store: «Установить», затем откройте "
-              "расширение (значок пазла → LINE) и войдите по QR. Окно не закрывайте.")
+        print("Chrome window is open on the LINE page in the Chrome Web Store: click \"Add to Chrome\", then open "
+              "the extension (puzzle icon → LINE) and log in with QR. Do not close the window.")
         ids = installed_extensions()
         if ids:
-            print("Уже установлены:", ", ".join(f"{i} {n}" for i, n in ids))
+            print("Already installed:", ", ".join(f"{i} {n}" for i, n in ids))
     return 0
 
 
-# ---------------------------------------------------------------- браузер
+# ---------------------------------------------------------------- browser
 def chrome_command(url: str) -> list[str]:
     return [chrome_bin(), f"--user-data-dir={config.LINE_PROFILE_DIR}", *CHROME_ARGS,
             f"--remote-debugging-port={config.LINE_CDP_PORT}", "--remote-debugging-address=127.0.0.1",
@@ -224,30 +224,30 @@ def chrome_command(url: str) -> list[str]:
 
 
 def run_chrome() -> int:
-    """Режим --chrome (служба inbox-line-chrome): обычный Chrome с профилем LINE, работает постоянно.
+    """--chrome mode (inbox-line-chrome service): regular Chrome with the LINE profile, runs all the time.
 
-    LINE для Chrome теряет вход при закрытии браузера, поэтому Chrome живёт отдельно
-    от сборщика: сборщик можно перезапускать, сессия LINE остаётся.
+    LINE for Chrome loses the login when the browser closes, so Chrome lives separately
+    from the collector: the collector can be restarted, the LINE session stays.
     """
     if not chrome_bin():
-        print("Google Chrome не установлен")
+        print("Google Chrome is not installed")
         return 2
     if profile_in_use():
-        print("Профиль LINE уже открыт другим Chrome")
+        print("The LINE profile is already open in another Chrome")
         return 2
     config.LINE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(config.LINE_PROFILE_DIR, 0o700)
     url = f"chrome-extension://{config.LINE_EXTENSION_ID}/{config.LINE_PAGE}" if extension_installed() else STORE_URL
     cmd = chrome_command(url)
-    os.execv(cmd[0], cmd)  # Chrome становится главным процессом службы
+    os.execv(cmd[0], cmd)  # Chrome becomes the main process of the service
 
 
 class Browser:
-    """Подключение Playwright по CDP к Chrome из inbox-line-chrome (127.0.0.1:LINE_CDP_PORT).
+    """Playwright connection over CDP to the Chrome from inbox-line-chrome (127.0.0.1:LINE_CDP_PORT).
 
-    Почему не launch_persistent_context(channel="chrome"): Chrome, запущенный Playwright,
-    помечен navigator.webdriver = true, и LINE в нём не входил. А главное, вход LINE
-    живёт только пока открыт Chrome, поэтому сборщик Chrome не запускает и не закрывает.
+    Why not launch_persistent_context(channel="chrome"): Chrome started by Playwright
+    has navigator.webdriver = true, and LINE would not log in there. More importantly, the LINE
+    login lives only while Chrome is open, so the collector never starts or closes Chrome.
     """
 
     def __init__(self):
@@ -265,12 +265,12 @@ class Browser:
             except Exception as e:
                 last = e
                 if loop.time() > end:
-                    raise RuntimeError("Chrome с LINE не запущен (systemctl --user start inbox-line-chrome)") from last
+                    raise RuntimeError("Chrome with LINE is not running (systemctl --user start inbox-line-chrome)") from last
                 await asyncio.sleep(2)
         ctx = self.browser.contexts[0]
         self.page = next((p for p in ctx.pages if p.url.startswith(url)), None)
         if self.page is None:
-            # вкладки LINE нет — открыть (это та же сессия Chrome, вход не теряется)
+            # no LINE tab — open one (same Chrome session, the login is kept)
             self.page = await ctx.new_page()
             await self.page.goto(url, wait_until="domcontentloaded")
         return self.page
@@ -278,13 +278,13 @@ class Browser:
     async def close(self):
         try:
             if self.browser:
-                await self.browser.close()  # для CDP только отключается, Chrome продолжает работать
+                await self.browser.close()  # for CDP this only disconnects, Chrome keeps running
         except Exception:
             pass
 
 
 async def wait_logged_in(page, timeout: float) -> str:
-    """Ждёт, пока LINE войдёт сам (экран входа сменится приложением). -> 'ok' / 'login' / 'nolist'."""
+    """Wait until LINE logs in by itself (the login screen turns into the app). -> 'ok' / 'login' / 'nolist'."""
     loop = asyncio.get_running_loop()
     end = loop.time() + timeout
     state = "nolist"
@@ -303,7 +303,7 @@ async def wait_logged_in(page, timeout: float) -> str:
 
 
 async def show_chat_list(page) -> None:
-    """Переключить вкладку приложения на список чатов (как нажать «Чаты»). Ни один чат не открывается."""
+    """Switch the app tab to the chat list (like clicking "Chats"). No chat is opened."""
     if page.url.partition("#")[2] != CHATS_ROUTE.lstrip("#"):
         await page.evaluate("r => { location.hash = r }", CHATS_ROUTE)
         await page.wait_for_timeout(3000)
@@ -312,7 +312,7 @@ async def show_chat_list(page) -> None:
 async def probe() -> int:
     from playwright.async_api import async_playwright
     if not chrome_bin():
-        print("Google Chrome не установлен. См. README, раздел LINE.")
+        print("Google Chrome is not installed. See README, LINE section.")
         return 2
     async with async_playwright() as pw:
         br = Browser()
@@ -322,15 +322,15 @@ async def probe() -> int:
             print(e)
             return 2
         state = await wait_logged_in(page, 10)
-        print(f"Вход: {state}, маршрут: {page.url.partition('#')[2] or '—'}")
+        print(f"Login: {state}, route: {page.url.partition('#')[2] or '—'}")
         nav = await page.evaluate(r"""() => [...document.querySelectorAll('[class*="gnb"] a, [class*="gnb"] button')]
             .map(e => [String(e.className).split(/\s+/)[0], e.getAttribute('href'), e.getAttribute('aria-label') || e.getAttribute('title')])""")
-        print("Навигация:", nav)
+        print("Navigation:", nav)
         if state == "ok":
             await show_chat_list(page)
             await page.wait_for_timeout(4000)
         elif state == "login":
-            print("LINE не вошёл: отсканируйте QR в окне Chrome (служба inbox-line-chrome).")
+            print("LINE is not logged in: scan the QR code in the Chrome window (inbox-line-chrome service).")
         snap = await page.evaluate(EXTRACT_JS, SELECTORS)
         classes = await page.evaluate(r"""() => {
             const c = new Map();
@@ -340,22 +340,22 @@ async def probe() -> int:
                   c.set(k, (c.get(k) || 0) + 1);
             return [...c.entries()].sort((a, b) => b[1] - a[1]).slice(0, 60);
         }""")
-        print(f"Страница: {page.url}  заголовок: {snap['title']!r}")
-        print(f"Список чатов: {'да' if snap['list'] else 'нет'}; экран входа: {'да' if snap['login'] else 'нет'}; "
-              f"открыт чат: {'ДА' if snap['room'] else 'нет'}")
-        print(f"Элементов списка: {len(snap['items'])}")
+        print(f"Page: {page.url}  title: {snap['title']!r}")
+        print(f"Chat list: {'yes' if snap['list'] else 'no'}; login screen: {'yes' if snap['login'] else 'no'}; "
+              f"chat open: {'YES' if snap['room'] else 'no'}")
+        print(f"List items: {len(snap['items'])}")
         for it in snap["items"][:15]:
             name, is_group = split_group(it["name"])
-            print(f"  имя {short(name)}{' [группа]' if is_group or it['group'] else ''}  превью {short(it['preview'])}  "
-                  f"время {it['time'] or '—'}  непрочит. {it['unread']}{'  [выбран]' if it['selected'] else ''}")
-        print("Классы на странице (для настройки LINE_SEL_*):")
+            print(f"  name {short(name)}{' [group]' if is_group or it['group'] else ''}  preview {short(it['preview'])}  "
+                  f"time {it['time'] or '—'}  unread {it['unread']}{'  [selected]' if it['selected'] else ''}")
+        print("Classes on the page (for setting LINE_SEL_*):")
         for k, n in classes:
             print(f"  {n:4d}  {k}")
         await br.close()
     return 0
 
 
-# ---------------------------------------------------------------- служба
+# ---------------------------------------------------------------- service
 class LineCollector:
     def __init__(self):
         self.pipe = Pipeline({SOURCE}, context_fn=self.context_for)
@@ -374,7 +374,7 @@ class LineCollector:
             "SELECT ts, who, text FROM chat_log WHERE chat_key=? AND ts<? ORDER BY ts DESC LIMIT 8",
             (chat_key, rows[0]["ts"])).fetchall()
         return [f"- [{datetime.fromtimestamp(r['ts']):%d.%m %H:%M}] "
-                f"{'Глеб' if r['who'] == 'me' else 'Собеседник'}: {(r['text'] or '')[:400]}" for r in reversed(prev)]
+                f"{'Gleb' if r['who'] == 'me' else 'Other person'}: {(r['text'] or '')[:400]}" for r in reversed(prev)]
 
     def wanted(self, name: str, is_group: bool) -> bool:
         return not is_group or name.casefold() in self.groups
@@ -384,10 +384,10 @@ class LineCollector:
             try:
                 snap = await page.evaluate(EXTRACT_JS, SELECTORS)
             except Exception as e:
-                log.warning("Страница не читается: %s", str(e)[:200])
+                log.warning("Cannot read the page: %s", str(e)[:200])
                 return
             if not snap["items"] and not snap["login"] and page.url.partition("#")[2] not in ("", "/"):
-                await show_chat_list(page)  # открыта другая вкладка приложения (не чат)
+                await show_chat_list(page)  # another app tab is open (not a chat)
                 snap = await page.evaluate(EXTRACT_JS, SELECTORS)
             await self.check_state(snap)
             if self.done.is_set() or not snap["items"]:
@@ -395,10 +395,10 @@ class LineCollector:
             if snap["room"] or any(i["selected"] for i in snap["items"]):
                 if not self.room_warned:
                     self.room_warned = True
-                    log.warning("В окне LINE открыт чат — его сообщения помечаются прочитанными")
-                    await alert("⚠️ LINE: в окне сборщика открыт чат. Пока он открыт, его сообщения "
-                                "помечаются прочитанными у отправителя. Закройте чат в окне Chrome "
-                                "(сборщик сам ничего не нажимает).")
+                    log.warning("A chat is open in the LINE window — its messages get marked as read")
+                    await alert("⚠️ LINE: a chat is open in the collector window. While it is open, its messages "
+                                "show as read to the sender. Close the chat in the Chrome window "
+                                "(the collector never clicks anything itself).")
             else:
                 self.room_warned = False
             await self.diff(snap["items"])
@@ -412,12 +412,12 @@ class LineCollector:
         if snap["login"]:
             self.login_since = self.login_since or now
             if now - self.login_since >= LOGIN_CONFIRM_SECONDS:
-                self.stop("logout", "LINE разлогинил: в расширении экран входа")
+                self.stop("logout", "LINE logged out: the extension shows the login screen")
             return
         self.nolist_since = self.nolist_since or now
         if now - self.nolist_since >= NO_LIST_LIMIT:
-            self.stop("no_list", f"список чатов не виден {NO_LIST_LIMIT // 60} мин (разметка LINE поменялась "
-                                 "или страница не загрузилась)")
+            self.stop("no_list", f"chat list not visible for {NO_LIST_LIMIT // 60} min (LINE markup changed "
+                                 "or the page did not load)")
 
     def stop(self, reason: str, text: str) -> None:
         if not self.done.is_set():
@@ -438,19 +438,19 @@ class LineCollector:
             prev = state.get(raw)
             state[raw] = cur
             if first_run or prev is None or not self.wanted(name, is_group):
-                continue  # первый запуск/новый в списке чат без истории — только запоминаем
-            # время не учитываем: метка сама меняется («12:30» → «Вчера»)
+                continue  # first run / new chat in the list with no history — just remember it
+            # ignore time: the label changes by itself ("12:30" -> "Yesterday")
             changed = cur["p"] != prev["p"]
             chat_key = f"line:{name}"
             if cur["u"] > prev["u"] or (cur["u"] > 0 and changed):
                 await self.new_message(name, is_group, chat_key, cur, max(cur["u"] - prev["u"], 1), now)
             elif changed and cur["u"] == 0:
-                # превью сменилось, непрочитанных нет: последнее сообщение — Глеба (ответил с телефона)
+                # preview changed, no unread: the last message is Gleb's (he replied from his phone)
                 self.conn.execute("INSERT INTO chat_log(chat_key, ts, who, text) VALUES(?,?,?,?)",
                                   (chat_key, now, "me", cur["p"][:1000]))
                 await self.pipe.mark_chat_answered(chat_key, now)
         if first_run:
-            log.info("Первый запуск: запомнил %d чатов, старые сообщения пропускаю", len(state))
+            log.info("First run: remembered %d chats, skipping old messages", len(state))
         self.state = state
         db.kv_set(self.conn, "line_state", json.dumps(state, ensure_ascii=False))
 
@@ -459,24 +459,24 @@ class LineCollector:
         key = f"line:{hashlib.sha1(name.encode()).hexdigest()[:10]}:{h}"
         if self.pipe.exists(key):
             return
-        note = f"[ещё {added - 1} непрочитанных до этого — в списке LINE видно только последнее]" if added > 1 else None
+        note = f"[{added - 1} more unread before this — the LINE list shows only the last one]" if added > 1 else None
         self.conn.execute("INSERT INTO chat_log(chat_key, ts, who, text) VALUES(?,?,?,?)",
                           (chat_key, now, "them", cur["p"][:1000]))
         await self.pipe.ingest(Incoming(
             id=key, source=SOURCE, chat_key=chat_key, sender=name, text=cur["p"], ts=now,
-            kind="группа" if is_group else "личное", media_text=note,
+            kind="group" if is_group else "personal", media_text=note,
             meta={"chat": name, "group": is_group, "unread": cur["u"], "time_label": cur["t"]},
         ))
 
     async def run(self) -> int:
         from playwright.async_api import async_playwright
         if not chrome_bin():
-            log.error("Google Chrome не установлен")
+            log.error("Google Chrome is not installed")
             return 2
         if not extension_installed():
-            log.error("В профиле нет расширения LINE. Запустите: python -m inbox.line_collector --setup")
-            await alert("⚠️ LINE: сборщик не запущен — нет расширения в профиле. "
-                        "Нужно: python -m inbox.line_collector --setup")
+            log.error("No LINE extension in the profile. Run: python -m inbox.line_collector --setup")
+            await alert("⚠️ LINE: collector not started — no extension in the profile. "
+                        "Run: python -m inbox.line_collector --setup")
             return 2
         self.conn.execute("DELETE FROM chat_log WHERE chat_key LIKE 'line:%' AND ts < ?",
                           (db.now() - CHAT_LOG_DAYS * 86400,))
@@ -489,17 +489,17 @@ class LineCollector:
                 self.stop("no_chrome", str(e))
                 await self.report(*self.stop_reason)
                 return 2
-            log.info("Подключился к Chrome с LINE")
+            log.info("Connected to Chrome with LINE")
             br.browser.on("disconnected", lambda *_: self.stop(
-                "chrome_gone", "Chrome с LINE закрылся или упал — вход LINE потерян"))
-            page.on("close", lambda *_: self.stop("closed", "вкладку LINE закрыли"))
+                "chrome_gone", "Chrome with LINE closed or crashed — LINE login lost"))
+            page.on("close", lambda *_: self.stop("closed", "the LINE tab was closed"))
             state = await wait_logged_in(page, 60)
             if state != "ok":
                 self.stop("logout" if state == "login" else "no_list",
-                          "LINE разлогинил: в расширении экран входа" if state == "login"
-                          else "приложение LINE не загрузилось")
+                          "LINE logged out: the extension shows the login screen" if state == "login"
+                          else "the LINE app did not load")
             else:
-                log.info("LINE в аккаунте, открываю список чатов")
+                log.info("LINE is logged in, opening the chat list")
                 await show_chat_list(page)
 
             pending = asyncio.Event()
@@ -510,7 +510,7 @@ class LineCollector:
             async def observe():
                 while not self.done.is_set():
                     try:
-                        await page.evaluate(OBSERVER_JS)  # заново после перезагрузки страницы самим LINE
+                        await page.evaluate(OBSERVER_JS)  # again after LINE reloads the page itself
                     except Exception:
                         pass
                     try:
@@ -521,11 +521,11 @@ class LineCollector:
                     await self.scan(page)
 
             obs = asyncio.create_task(observe())
-            log.info("Сборщик LINE запущен, личные чаты + группы: %s", ", ".join(config.LINE_GROUPS) or "нет")
+            log.info("LINE collector started, personal chats + groups: %s", ", ".join(config.LINE_GROUPS) or "none")
             await self.done.wait()
             obs.cancel()
             retry.cancel()
-            await asyncio.gather(obs, retry, return_exceptions=True)  # дождаться, пока задачи отпустят страницу
+            await asyncio.gather(obs, retry, return_exceptions=True)  # wait until the tasks release the page
             reason, text = self.stop_reason or ("shutdown", "")
             if reason != "shutdown":
                 await self.report(reason, text)
@@ -534,26 +534,26 @@ class LineCollector:
 
     async def report(self, reason: str, text: str) -> None:
         log.error("LINE: %s", text)
-        lines = [f"⚠️ LINE: {text}", "", "Сборщик inbox-line остановлен и сам не перезапустится."]
+        lines = [f"⚠️ LINE: {text}", "", "The inbox-line collector is stopped and will not restart by itself."]
         if reason in ("logout", "chrome_gone", "no_chrome"):
-            lines += ["Войти заново: .venv/bin/python -m inbox.line_collector --setup "
-                      "(откроет окно Chrome с LINE), отсканировать QR с iPhone, окно НЕ закрывать; "
-                      "затем systemctl --user start inbox-line"]
+            lines += ["To log in again: .venv/bin/python -m inbox.line_collector --setup "
+                      "(opens the Chrome window with LINE), scan the QR code with the iPhone, do NOT close the window; "
+                      "then systemctl --user start inbox-line"]
         elif reason == "no_list":
-            lines += ["Проверьте окно Chrome. Сверить разметку: python -m inbox.line_collector --probe"]
+            lines += ["Check the Chrome window. To check the markup: python -m inbox.line_collector --probe"]
         else:
-            lines = [f"⚠️ LINE: {text}. systemd перезапустит сборщик (не больше 5 раз за час)."]
+            lines = [f"⚠️ LINE: {text}. systemd will restart the collector (at most 5 times per hour)."]
         await alert("\n".join(lines))
         db.kv_set(self.conn, "line_stopped", json.dumps({"reason": reason, "text": text, "at": db.now()},
                                                          ensure_ascii=False))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Сборщик LINE (только список чатов, только чтение)")
+    ap = argparse.ArgumentParser(description="LINE collector (chat list only, read-only)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--setup", action="store_true", help="открыть окно Chrome с LINE: установить расширение, войти")
-    g.add_argument("--chrome", action="store_true", help="для службы inbox-line-chrome: запустить Chrome с LINE")
-    g.add_argument("--probe", action="store_true", help="показать, что видно на странице расширения")
+    g.add_argument("--setup", action="store_true", help="open the Chrome window with LINE: install the extension, log in")
+    g.add_argument("--chrome", action="store_true", help="for the inbox-line-chrome service: start Chrome with LINE")
+    g.add_argument("--probe", action="store_true", help="show what is visible on the extension page")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     if args.setup:

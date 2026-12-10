@@ -3,7 +3,7 @@ Description=Unified inbox: nightly cleanup at 03:00
 
 [Timer]
 OnCalendar=*-*-* 03:00:00
-# если компьютер был выключен в 3:00 — запустить при включении
+# if the computer was off at 3:00, run at power-on
 Persistent=true
 
 [Install]

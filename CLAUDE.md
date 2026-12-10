@@ -1,66 +1,68 @@
-# Единый инбокс: инструкции для Claude в проекте
+# Unified Inbox: instructions for Claude in this project
 
-## Что строим
-Система следит за всеми входящими сообщениями Глеба (Telegram, WhatsApp, LINE, несколько почтовых ящиков), оценивает их важность, напоминает о неотвеченных и даёт отвечать из одного места. Ответы всегда пишет сам Глеб. Claude только сортирует, напоминает и предлагает, но ничего не делает без подтверждения.
+## What we are building
+The system watches all of Gleb's incoming messages (Telegram, WhatsApp, LINE, several mailboxes), evaluates their importance, reminds him about unanswered ones and lets him reply from one place. Gleb always writes the replies himself. Claude only sorts, reminds and suggests, and does nothing without confirmation.
 
-## Архитектура: три слоя
-1. **Linux-сервер (работает круглосуточно)**: сборщики, которые запускаются по событию, а не по таймеру:
-   - Telegram: Telethon (официальный API), обработчик новых сообщений.
-   - WhatsApp: Baileys (или мост mautrix-whatsapp), подключённый как связанное устройство.
-   - Почта: IMAP IDLE для каждого ящика (Gmail и остальные).
-   - LINE: официальное расширение LINE для Chrome + Playwright, на странице висит MutationObserver для новых и непрочитанных чатов.
-   - Каждый сборщик хранит ID последнего обработанного сообщения и старые не трогает.
-2. **Google Таблица**: мост и небольшая база.
-   - Лист «Входящие»: id, источник, чат/отправитель, текст (кратко), время, важность 1–5, статус (новое / прочитано / отвечено), причина оценки.
-   - Лист «Исходящие»: команды для Linux: ответ (источник, чат, текст), «в корзину», «отписаться». Статус: ожидает / выполнено / ошибка.
-   - Раз в день старые строки удаляются.
+## Architecture: three layers
+1. **Linux server (runs 24/7)**: collectors triggered by events, not by a timer:
+   - Telegram: Telethon (official API), new message handler.
+   - WhatsApp: Baileys (or the mautrix-whatsapp bridge), connected as a linked device.
+   - Mail: IMAP IDLE for each mailbox (Gmail and the others).
+   - LINE: the official LINE extension for Chrome + Playwright, with a MutationObserver on the page for new and unread chats.
+   - Each collector stores the ID of the last processed message and leaves older ones alone.
+2. **Google Sheet**: the bridge and a small database.
+   - "Inbox" sheet: id, source, chat/sender, text (short), time, importance 1–5, status (new / read / answered), reason for the evaluation.
+   - "Outbox" sheet: commands for Linux: reply (source, chat, text), "trash", "unsubscribe". Status: waiting / done / error.
+   - Old rows are deleted once a day.
 3. **Claude**:
-   - Оценку важности делает `claude -p` с Sonnet (по подписке Max). Новые строки отдаются пачкой раз в 5–10 минут, а не по одной на каждое сообщение.
-   - Координатор проекта читает таблицу и записывает на лист «Исходящие» ответы, которые продиктовал Глеб.
-   - Уведомления о важном приходят через Telegram-бота. Глеб может ответить реплаем, и скрипт доставит ответ в нужный мессенджер.
+   - Importance is evaluated by `claude -p` with Sonnet (on the Max subscription). New rows are sent in a batch every 5–10 minutes, not one call per message.
+   - The project coordinator reads the spreadsheet and writes replies dictated by Gleb to the "Outbox" sheet.
+   - Notifications about important messages come through a Telegram bot. Gleb can answer with a reply, and the script delivers it to the right messenger.
 
-## Решения, принятые позже (важнее схемы выше, если что-то расходится)
-- **Только личные сообщения.** Группы и каналы во всех мессенджерах по умолчанию игнорируются и в Claude не уходят. Позже появится список избранных групп: по ним раз в 1–2 часа короткая сводка.
-- **Оценка по триггеру, по одному сообщению.** Сборщик сначала пишет строку в таблицу, потом сразу вызывает оценку. Debounce несколько секунд: если человек шлёт несколько сообщений подряд, они уходят одним вызовом. Модель Sonnet: `claude -p --model sonnet`, по подписке Max. Если Claude недоступен, строка остаётся «не оценено» и обрабатывается повторно.
-- **Медиа в таблицу не кладём.** Файлы хранятся в `data/media/` (или на Google Drive), в таблице только путь и краткое описание от Claude.
-  - Фото и скриншоты передаются Claude как изображения.
-  - Голосовые расшифровываются локально через Whisper (faster-whisper), Claude получает текст.
-  - Видео: расшифровка звука + 3–5 кадров через ffmpeg.
-  - Ссылки: Claude может открыть и кратко пересказать.
-  - Музыка: только название.
-  - Раз в неделю медиа старше N дней удаляются.
-- **Уведомления по уровням.** Важность 5: настойчиво, повторять каждые несколько минут, пока Глеб не нажмёт «Прочитал». Важность 3–4: обычный пуш и одно напоминание через час. 1–2: только в дневной сводке. Канал бесплатный: Telegram-бот с кнопкой или ntfy (можно поднять на этом же Linux). Нажатие кнопки ставит в таблице статус «увидено».
-- **Просьбы о занятиях.** Claude извлекает из сообщения ученика, дату и время. Скрипт сверяется с Google Календарём. Если события нет или оно с чем-то пересекается, приходит пуш с кнопкой «Добавить в календарь». Сам ничего в календарь не добавлять.
-  - **Сделано (этап «встречи», только показ):** поле `meeting` в оценке, .ics разбирается кодом, `inbox/gcal.py` (занятость и свободные окна по Asia/Bangkok, весь день только для отпуска или отъезда), `inbox/meeting.py` (второй вызов Sonnet: вердикт, пояс МСК/Бангкок, 2–3 варианта, каждый перепроверяется кодом). Колонки «встреча», «варианты», «анализ встречи», блок «📅 Встреча» в карточке панели. Отдельных уведомлений о встречах нет, всё в панели.
-  - **Сделано (кнопки встреч и календарь):** «Вариант N» / «Согласиться» → черновик в outbox (отправка как раньше, после «Отправить»); WhatsApp и LINE — только текст для копирования и ссылка wa.me. Ожидающие встречи — таблица `pending_meetings` (`inbox/pending.py`), подтверждение слота собеседником определяет модель (`pending_choice`). Календарь меняется только по двум нажатиям и только основной: урок — зелёный (colorId 10) с именем из Students, перенос — patch найденного события, отмена — удаление после отдельного подтверждения, остальное — не зелёное, напоминание 30 мин, без гостей. Перед записью свежая проверка конфликтов. Журнал — `data/actions.log`.
-  - Модуль календаря не называть `calendar.py`: такое имя закрывает стандартный модуль Python.
-  - Репозиторий публичный. ID календарей и таблицы Students, имена учеников и тексты реальных сообщений хранятся только в `.env` и `data/`. В коде, тестах и коммитах их нет.
-- **Черновики ответов.** К важному сообщению Claude может приложить черновик с учётом календаря. Отправляет только Глеб, своими словами.
-- **Связь с проектом Daily Tracker** (калории, финансы, ученики, тренировки): у каждого проекта своя таблица, плюс общий лист-мост «Обмен» (кто, что, когда, статус «обработано»). Инбокс пишет туда, например, подтверждённые занятия. В таблицы Daily Tracker напрямую не писать.
-  - **Сделано (лист «Обмен»):** шапка id (`U-YYYYMMDD-NN` у нас), создано, от (UI|DT), тип, Student ID, кто, суть, дата урока, исходное сообщение, статус (new|taken|done|rejected), результат, обработано. От нас: lesson_added / lesson_moved / lesson_cancelled после действия с календарём, payment_claimed от оценщика (поле `payment_claim`). От DT: payment_reminder — notifier раз в 15 минут берёт строки new → taken, черновик напоминания пишет Sonnet, в панели «Отправить / Изменить / Не надо», отправка только через outbox после «Отправить»; WhatsApp и LINE — текст для копирования. Лист пишет только notifier (`inbox/exchange.py`, таблица `exchange` в базе).
-  - **Лист «Контакты»:** источник, чат/адрес, имя, Student ID, роль; заполняется только после ответа Глеба в панели, один вопрос на чат. Ночная чистка не трогает ни «Обмен», ни «Контакты».
+## Decisions made later (they override the scheme above where they differ)
+- **Personal messages only.** Groups and channels in all messengers are ignored by default and never go to Claude. Later there will be a list of favorite groups with a short digest every 1–2 hours.
+- **Evaluation on trigger, one message at a time.** The collector first writes the row to the spreadsheet, then calls the evaluation right away. Debounce of a few seconds: if a person sends several messages in a row, they go in one call. Model Sonnet: `claude -p --model sonnet`, on the Max subscription. If Claude is unavailable, the row stays `pending` (not evaluated) and is processed again.
+- **No media in the spreadsheet.** Files are stored in `data/media/` (or on Google Drive); the spreadsheet holds only the path and a short description from Claude.
+  - Photos and screenshots are passed to Claude as images.
+  - Voice messages are transcribed locally with Whisper (faster-whisper); Claude gets the text.
+  - Video: audio transcription + 3–5 frames via ffmpeg.
+  - Links: Claude may open them and summarize briefly.
+  - Music: name only.
+  - Once a week media older than N days are deleted.
+- **Notifications by level.** Importance 5: persistent, repeat every few minutes until Gleb taps "Read". Importance 3–4: a normal push and one reminder after an hour. 1–2: only in the daily digest. The channel is free: a Telegram bot with a button or ntfy (can run on the same Linux box). Tapping the button sets the status "seen" in the spreadsheet.
+- **Lesson requests.** Claude extracts the student, date and time from the message. The script checks Google Calendar. If there is no event or it overlaps something, a push with an "Add to calendar" button arrives. Never add anything to the calendar on its own.
+  - **Done (stage "meetings", display only):** `meeting` field in the evaluation, .ics parsed by code, `inbox/gcal.py` (busy times and free slots in Asia/Bangkok, all-day events only for vacation or trips), `inbox/meeting.py` (second Sonnet call: verdict, Moscow/Bangkok time zone, 2–3 options, each re-checked by code). Columns "meeting", "options", "meeting analysis", a "📅 Meeting" block in the panel card. No separate meeting notifications, everything is in the panel.
+  - **Done (meeting buttons and calendar):** "Option N" / "Accept" → draft in the outbox (sent as before, after "Send"); WhatsApp and LINE get only text for copying and a wa.me link. Pending meetings are the `pending_meetings` table (`inbox/pending.py`); the model detects that the other person confirmed a slot (`pending_choice`). The calendar is changed only after two taps and only the primary one: a lesson is green (colorId 10) with the name from Students, a reschedule is a patch of the found event, a cancellation is a delete after a separate confirmation, everything else is not green, 30-minute reminder, no guests. A fresh conflict check runs before writing. The log is `data/actions.log`.
+  - Do not name the calendar module `calendar.py`: that name shadows the Python standard module.
+  - The repository is public. Calendar IDs, the Students spreadsheet ID, student names and texts of real messages live only in `.env` and `data/`. They are not in code, tests or commits.
+- **Reply drafts.** Claude may attach a draft to an important message, taking the calendar into account. Only Gleb sends, in his own words.
+- **Link to the Daily Tracker project** (calories, finances, students, workouts): each project has its own spreadsheet, plus a shared bridge sheet "Exchange" (who, what, when, "processed" status). The inbox writes there, for example, confirmed lessons. Never write directly into Daily Tracker's spreadsheets.
+  - **Done ("Exchange" sheet):** header id (`U-YYYYMMDD-NN` for ours), created, from (UI|DT), type, Student ID, who, summary, lesson date, source message, status (new|taken|done|rejected), result, processed. From us: lesson_added / lesson_moved / lesson_cancelled after a calendar action, payment_claimed from the evaluator (field `payment_claim`). From DT: payment_reminder — the notifier takes new rows every 15 minutes (new → taken), Sonnet writes the reminder draft, the panel shows "Send / Edit / Not needed", sending only through the outbox after "Send"; WhatsApp and LINE get text for copying. Only the notifier writes the sheet (`inbox/exchange.py`, table `exchange` in the database).
+  - **"Contacts" sheet:** source, chat/address, name, Student ID, role (student / parent / other); filled only after Gleb answers in the panel, one question per chat. Nightly cleanup touches neither "Exchange" nor "Contacts".
+  - Since 2026-12-10 all sheet names, headers and stored values are in English (see README for the old → new table).
 
-## Жёсткие правила
-- **Никаких автоответов.** Отправлять можно только текст, который написал или явно утвердил Глеб. Claude может предложить черновик, но отправка всегда идёт после подтверждения.
-- **Писать только в уже существующие чаты.** Никаких новых контактов, рассылок и массовых отправок.
-- **Удаление писем только с подтверждением.** Claude присылает список кандидатов, по одной строке на письмо: от кого, тема, почему это мусор. Действовать только после ответа вроде «удали все, кроме третьего». Письма только перемещаются в корзину, навсегда ничего не удаляется.
-- **Отписка тоже только с подтверждением.** Кандидаты — частые отправители, чьи письма Глеб не открывает. Отписка идёт через заголовок List-Unsubscribe (one-click), после неё старые письма отправителя уходят в корзину.
-- Секреты (токены, сессии, пароли приложений, ключ сервисного аккаунта Google) хранятся только в `.env` и в папке сессий. В git они не попадают (`.gitignore`).
+## Hard rules
+- **No auto-replies.** Only text that Gleb wrote or explicitly approved may be sent. Claude may suggest a draft, but sending always happens after confirmation.
+- **Write only to existing chats.** No new contacts, no broadcasts, no mass sending.
+- **Deleting emails only with confirmation.** Claude sends a list of candidates, one line per email: from, subject, why it is junk. Act only after an answer like "delete all except the third". Emails are only moved to trash, nothing is ever deleted permanently.
+- **Unsubscribing also only with confirmation.** Candidates are frequent senders whose emails Gleb does not open. Unsubscribe goes through the List-Unsubscribe header (one-click), after which the sender's old emails go to trash.
+- Secrets (tokens, sessions, app passwords, the Google service account key) are stored only in `.env` and the sessions folder. They never go into git (`.gitignore`).
+- **The project is in English** (UI, prompts, logs, comments, docs, sheet names). Russian appears only in patterns that match incoming Russian content; drafts and replies are written in the language of the conversation.
 
-## Аккуратность с WhatsApp и LINE (снижаем риск блокировки)
-Неофициальные клиенты нарушают правила WhatsApp и LINE. Риск низкий, но не нулевой, поэтому:
-- **Стабильность.** Устройство подключается один раз, без лишних перелогинов. Сервер работает с домашнего интернета, без VPN и смены IP. Телефон с основным приложением периодически должен бывать онлайн.
-- **Поведение как у человека.** При отправке сначала отметить сообщения прочитанными, затем включить статус «печатает» (в Baileys `sendPresenceUpdate('composing')`), выдержать паузу в несколько секунд, соразмерную длине текста, и только потом отправлять. Отправки подряд не делать.
-- **По умолчанию только чтение.** Отправка через сервер редкая и только в существующие чаты.
-- **Библиотеки должны быть свежими.** Baileys регулярно обновлять: устаревшие версии сильнее всего отличаются от настоящего клиента.
-- **LINE:** обычный Chrome (не headless) с постоянным профилем, сессия сохраняется, повторно не логиниться.
-- Новые версии WhatsApp-сборщика сначала проверять на втором номере.
-- Если связанное устройство отключилось или пришло предупреждение, остановить сборщик и сообщить Глебу. Автоматически не переподключаться.
+## Care with WhatsApp and LINE (lowering the ban risk)
+Unofficial clients break WhatsApp and LINE rules. The risk is low but not zero, so:
+- **Stability.** The device is linked once, without extra re-logins. The server runs on the home internet connection, no VPN, no IP changes. The phone with the main app should be online from time to time.
+- **Human-like behavior.** When sending, first mark messages as read, then turn on "typing" (in Baileys `sendPresenceUpdate('composing')`), wait a few seconds in proportion to the text length, and only then send. No back-to-back sends.
+- **Read only by default.** Sending through the server is rare and only to existing chats.
+- **Libraries must be fresh.** Update Baileys regularly: outdated versions differ the most from the real client.
+- **LINE:** normal Chrome (not headless) with a persistent profile; the session is kept, do not log in again.
+- Test new versions of the WhatsApp collector on a second number first.
+- If the linked device is disconnected or a warning arrives, stop the collector and tell Gleb. Do not reconnect automatically.
 
-## Порядок разработки
-1. Таблица (листы и схема) и Telegram-бот для уведомлений.
-2. Сборщик Telegram, затем оценка важности через `claude -p`.
-3. Почта (все ящики через IMAP IDLE), корзина и отписка по подтверждению.
-4. WhatsApp (сначала на тестовом номере).
-5. LINE через расширение Chrome.
-6. Ответы из одного места: лист «Исходящие» и реплаи в боте.
+## Development order
+1. Spreadsheet (sheets and schema) and the Telegram notification bot.
+2. Telegram collector, then importance evaluation via `claude -p`.
+3. Mail (all mailboxes via IMAP IDLE), trash and unsubscribe after confirmation.
+4. WhatsApp (on a test number first).
+5. LINE via the Chrome extension.
+6. Replies from one place: the "Outbox" sheet and replies in the bot.

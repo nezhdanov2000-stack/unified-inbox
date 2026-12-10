@@ -1,8 +1,8 @@
-"""Приглашения в письмах (text/calendar, .ics): разбор кодом, без модели.
+"""Invitations in emails (text/calendar, .ics): parsed by code, no model.
 
-Из письма берётся первое событие VEVENT: время, тема, UID (iCalUID), организатор.
-Время переводится в Asia/Bangkok. Результат кладётся в meta письма («invite») и
-превращается в поле meeting той же формы, что выдаёт оценщик.
+The first VEVENT of the email is used: time, subject, UID (iCalUID), organizer.
+The time is converted to Asia/Bangkok. The result goes into the email meta ("invite") and
+becomes a meeting field of the same shape the evaluator produces.
 """
 import logging
 from datetime import date, datetime, timedelta
@@ -22,7 +22,7 @@ def is_ics_part(ctype: str, filename: str | None) -> bool:
 
 
 def _dt(v) -> tuple[datetime | None, bool]:
-    """(время в поясе встреч, это весь день?)."""
+    """(time in the meeting time zone, is it all-day?)."""
     if v is None:
         return None, False
     v = v.dt
@@ -35,11 +35,11 @@ def _dt(v) -> tuple[datetime | None, bool]:
 
 
 def parse_ics(data: bytes) -> dict | None:
-    """Первое событие приглашения -> {uid, summary, start, end, all_day, method, organizer, location}."""
+    """First event of the invitation -> {uid, summary, start, end, all_day, method, organizer, location}."""
     try:
         cal = Calendar.from_ical(data)
     except Exception as e:
-        log.warning("Не разобрался .ics: %s", e)
+        log.warning("Could not parse .ics: %s", e)
         return None
     method = str(cal.get("METHOD") or "").upper()
     for ev in cal.walk("VEVENT"):
@@ -64,7 +64,7 @@ def parse_ics(data: bytes) -> dict | None:
 
 
 def to_meeting(inv: dict) -> dict:
-    """Приглашение -> поле meeting в формате оценщика."""
+    """Invitation -> meeting field in the evaluator format."""
     start = datetime.fromisoformat(inv["start"])
     end = datetime.fromisoformat(inv["end"])
     slot = {"date": start.strftime("%Y-%m-%d"),
@@ -76,7 +76,7 @@ def to_meeting(inv: dict) -> dict:
         "proposed": [slot],
         "duration_min": None if inv.get("all_day") else int((end - start).total_seconds() // 60),
         "tz_hint": config.MEET_TZ,
-        "quote": f"Приглашение: {inv.get('summary') or '(без темы)'}"[:300],
+        "quote": f"Invitation: {inv.get('summary') or '(no subject)'}"[:300],
         "student": None,
         "action": "new",
         "original": None,

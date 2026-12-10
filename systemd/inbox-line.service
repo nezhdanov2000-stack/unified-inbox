@@ -1,11 +1,11 @@
 [Unit]
 Description=Unified inbox: LINE collector (Chrome extension, chat list only, read-only)
-# нужен рабочий стол: Chrome с видимым окном (DISPLAY/XAUTHORITY из сессии GNOME)
-# Chrome с LINE — отдельная служба; сборщик только подключается к нему по CDP
+# needs the desktop: Chrome with a visible window (DISPLAY/XAUTHORITY from the GNOME session)
+# Chrome with LINE is a separate service; the collector only connects to it over CDP
 After=graphical-session.target network-online.target inbox-line-chrome.service
 Wants=inbox-line-chrome.service
 PartOf=graphical-session.target
-# закрыли вкладку LINE (код 1) — перезапуск; лимит считает и ручные перезапуски
+# LINE tab closed (code 1) — restart; the limit also counts manual restarts
 StartLimitIntervalSec=3600
 StartLimitBurst=5
 
@@ -16,9 +16,9 @@ ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.line_collector
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=60
-# код 2: LINE разлогинил, Chrome закрылся, нет расширения или не виден список — уведомление ушло в бот
+# code 2: LINE logged out, Chrome closed, no extension or the list is not visible — a notification went to the bot
 RestartPreventExitStatus=2
-# SIGTERM только Python: драйвер Playwright должен дожить до штатного отключения
+# SIGTERM only to Python: the Playwright driver must live until a clean disconnect
 KillMode=mixed
 TimeoutStopSec=30
 

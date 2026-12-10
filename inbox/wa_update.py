@@ -1,14 +1,14 @@
-"""Свежесть Baileys: устаревшие версии сильнее отличаются от настоящего клиента.
+"""Keep Baileys fresh: old versions differ more from the real client.
 
-  --check  (по умолчанию, раз в неделю из inbox-wa-update.timer): сравнить
-           установленную версию с последней в npm; если вышла новая — один раз
-           написать Глебу в бот.
-  --apply  поставить baileys@latest в wa/ (package.json и package-lock.json
-           обновятся). Службу после этого перезапустить руками:
+  --check  (default, weekly from inbox-wa-update.timer): compare the
+           installed version with the latest on npm; if a new one is out, message
+           Gleb in the bot once.
+  --apply  install baileys@latest in wa/ (package.json and package-lock.json
+           get updated). Then restart the service by hand:
            systemctl --user restart inbox-whatsapp
-           По CLAUDE.md новую версию сначала проверить на втором номере.
+           Per CLAUDE.md, test a new version on the second number first.
 
-Запуск: .venv/bin/python -m inbox.wa_update [--check | --apply]
+Run: .venv/bin/python -m inbox.wa_update [--check | --apply]
 """
 import argparse
 import asyncio
@@ -35,7 +35,7 @@ def installed() -> str:
 def npm() -> str:
     exe = shutil.which("npm")
     if not exe:
-        raise RuntimeError("npm не найден в PATH")
+        raise RuntimeError("npm not found in PATH")
     return exe
 
 
@@ -55,26 +55,26 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
 
     cur, new = installed(), latest()
-    log.info("Baileys: установлена %s, последняя %s", cur or "—", new)
+    log.info("Baileys: installed %s, latest %s", cur or "—", new)
     if args.apply:
         if cur == new:
-            print("Уже последняя версия.")
+            print("Already the latest version.")
             return 0
         r = subprocess.run([npm(), "install", "--no-audit", "--no-fund", f"baileys@{new}"], cwd=WA_DIR)
         if r.returncode != 0:
             return r.returncode
-        print(f"Baileys {cur} → {installed()}. Перезапустите службу: systemctl --user restart inbox-whatsapp")
-        print("Не забудьте закоммитить wa/package.json и wa/package-lock.json.")
+        print(f"Baileys {cur} → {installed()}. Restart the service: systemctl --user restart inbox-whatsapp")
+        print("Remember to commit wa/package.json and wa/package-lock.json.")
         return 0
 
     if cur and cur != new:
         conn = db.connect()
         if db.kv_get(conn, "wa_update_notified") != new:
             asyncio.run(alert(
-                f"⬆️ Вышла Baileys {new} (стоит {cur}).\n"
-                "Обновить: .venv/bin/python -m inbox.wa_update --apply, "
-                "затем systemctl --user restart inbox-whatsapp.\n"
-                "По правилам проекта новую версию сначала проверить на втором номере."))
+                f"⬆️ Baileys {new} is out (installed: {cur}).\n"
+                "Update: .venv/bin/python -m inbox.wa_update --apply, "
+                "then systemctl --user restart inbox-whatsapp.\n"
+                "Project rules: test a new version on the second number first."))
             db.kv_set(conn, "wa_update_notified", new)
     return 0
 

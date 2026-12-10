@@ -1,4 +1,4 @@
-"""Медиа: скачивание из Telegram; расшифровка голосовых и видео, кадры через ffmpeg (общие для всех)."""
+"""Media: download from Telegram; transcription of voice and video, frames via ffmpeg (shared by all sources)."""
 import asyncio
 import logging
 import subprocess
@@ -35,13 +35,13 @@ def _get_whisper():
         if _whisper is None:
             from faster_whisper import WhisperModel
 
-            log.info("Загружаю faster-whisper (%s, CPU, int8)...", config.WHISPER_MODEL)
+            log.info("Loading faster-whisper (%s, CPU, int8)...", config.WHISPER_MODEL)
             _whisper = WhisperModel(config.WHISPER_MODEL, device="cpu", compute_type="int8")
         return _whisper
 
 
 def _decode_audio(path: Path):
-    """Звук -> 16 кГц моно float32 через системный ffmpeg (без PyAV)."""
+    """Audio -> 16 kHz mono float32 via the system ffmpeg (no PyAV)."""
     import numpy as np
 
     r = subprocess.run(
@@ -61,12 +61,12 @@ def transcribe(path: Path) -> str:
     model = _get_whisper()
     segments, info = model.transcribe(audio, vad_filter=True, beam_size=5)
     text = " ".join(s.text.strip() for s in segments).strip()
-    log.info("Расшифровано %s (%s, %.0f c)", path.name, info.language, info.duration)
+    log.info("Transcribed %s (%s, %.0f s)", path.name, info.language, info.duration)
     return text
 
 
 def video_frames(path: Path, n: int = 4) -> list[Path]:
-    """3–5 кадров, равномерно по длительности."""
+    """3–5 frames, evenly spread over the duration."""
     try:
         dur = float(subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
@@ -93,32 +93,32 @@ def _attr(doc, cls):
 
 
 def classify(msg) -> tuple[str | None, str | None]:
-    """(вид медиа, текстовое описание без скачивания)."""
+    """(media kind, text description without downloading)."""
     m = msg.media
     if m is None:
         return None, None
     if isinstance(m, MessageMediaPhoto):
         return "photo", None
     if isinstance(m, MessageMediaWebPage):
-        return None, None  # ссылка уже в тексте
+        return None, None  # the link is already in the text
     if isinstance(m, (MessageMediaGeo, MessageMediaGeoLive, MessageMediaVenue)):
-        return "location", "[геопозиция]"
+        return "location", "[location]"
     if isinstance(m, MessageMediaContact):
-        return "contact", f"[контакт: {m.first_name} {m.last_name}]".strip()
+        return "contact", f"[contact: {m.first_name} {m.last_name}]".strip()
     if isinstance(m, MessageMediaPoll):
-        return "poll", f"[опрос: {m.poll.question.text if hasattr(m.poll.question, 'text') else m.poll.question}]"
+        return "poll", f"[poll: {m.poll.question.text if hasattr(m.poll.question, 'text') else m.poll.question}]"
     if isinstance(m, MessageMediaDocument) and m.document:
         doc = m.document
         if _attr(doc, DocumentAttributeSticker):
             st = _attr(doc, DocumentAttributeSticker)
-            return "sticker", f"[стикер {st.alt or ''}]".strip()
+            return "sticker", f"[sticker {st.alt or ''}]".strip()
         audio = _attr(doc, DocumentAttributeAudio)
         if audio and audio.voice:
             return "voice", None
-        if audio:  # музыка: только название
+        if audio:  # music: title only
             title = " — ".join(x for x in (audio.performer, audio.title) if x)
             fn = _attr(doc, DocumentAttributeFilename)
-            return "audio", f"[музыка: {title or (fn.file_name if fn else 'без названия')}]"
+            return "audio", f"[music: {title or (fn.file_name if fn else 'untitled')}]"
         video = _attr(doc, DocumentAttributeVideo)
         if video:
             return ("video_note" if video.round_message else "video"), None
@@ -126,14 +126,14 @@ def classify(msg) -> tuple[str | None, str | None]:
         if mime.startswith("image/") and mime != "image/gif":
             return "image", None
         fn = _attr(doc, DocumentAttributeFilename)
-        return "document", f"[файл: {fn.file_name if fn else mime}, {doc.size // 1024} КБ]"
-    return "other", "[вложение]"
+        return "document", f"[file: {fn.file_name if fn else mime}, {doc.size // 1024} KB]"
+    return "other", "[attachment]"
 
 
 async def process(client, msg) -> dict:
-    """Скачивает медиа и готовит его для Claude.
+    """Downloads media and prepares it for Claude.
 
-    Возвращает dict: media_kind, media_path, media_text, frames (список путей).
+    Returns a dict: media_kind, media_path, media_text, frames (list of paths).
     """
     kind, desc = classify(msg)
     res = {"media_kind": kind, "media_path": None, "media_text": desc, "frames": []}
@@ -142,7 +142,7 @@ async def process(client, msg) -> dict:
 
     size = getattr(getattr(msg.media, "document", None), "size", 0) or 0
     if size > config.MAX_DOWNLOAD_MB * 1024 * 1024:
-        res["media_text"] = (desc or f"[{kind}]") + f" (не скачан, {size // (1024 * 1024)} МБ)"
+        res["media_text"] = (desc or f"[{kind}]") + f" (not downloaded, {size // (1024 * 1024)} MB)"
         return res
 
     day = datetime.fromtimestamp(msg.date.timestamp()).strftime("%Y-%m-%d")
@@ -151,8 +151,8 @@ async def process(client, msg) -> dict:
     try:
         path = await client.download_media(msg, file=str(folder / f"{msg.chat_id}_{msg.id}"))
     except Exception as e:
-        log.warning("Не скачалось медиа %s:%s: %s", msg.chat_id, msg.id, e)
-        res["media_text"] = desc or f"[{kind}, не удалось скачать]"
+        log.warning("Media download failed %s:%s: %s", msg.chat_id, msg.id, e)
+        res["media_text"] = desc or f"[{kind}, download failed]"
         return res
     if not path:
         return res
@@ -164,10 +164,10 @@ async def process(client, msg) -> dict:
 
 
 async def postprocess(kind: str, path: Path) -> dict:
-    """Готовит скачанный файл для Claude: голос -> текст, видео -> текст + кадры.
+    """Prepares a downloaded file for Claude: voice -> text, video -> text + frames.
 
-    Общая часть для всех мессенджеров. Возвращает только изменённые поля
-    (media_text, frames); для фото и документов — пустой dict.
+    Shared by all messengers. Returns only the changed fields
+    (media_text, frames); an empty dict for photos and documents.
     """
     res: dict = {}
     try:
@@ -176,9 +176,9 @@ async def postprocess(kind: str, path: Path) -> dict:
         elif kind in ("video", "video_note"):
             text = await asyncio.to_thread(transcribe, path)
             frames = await asyncio.to_thread(video_frames, path, 4)
-            res["media_text"] = text or "[в видео нет речи]"
+            res["media_text"] = text or "[no speech in the video]"
             res["frames"] = [str(f) for f in frames]
     except Exception as e:
-        log.exception("Ошибка обработки %s: %s", path.name, e)
-        res["media_text"] = f"[{kind}, расшифровка не удалась]"
+        log.exception("Processing error %s: %s", path.name, e)
+        res["media_text"] = f"[{kind}, transcription failed]"
     return res

@@ -1,4 +1,4 @@
-"""Разбор письма: отправитель, тема, текст, вложения, тип (письмо / рассылка / промо)."""
+"""Email parsing: sender, subject, body, attachments, kind (email / newsletter / promo)."""
 import html
 import re
 from dataclasses import dataclass, field
@@ -10,7 +10,7 @@ from email.utils import getaddresses
 from . import ics
 
 BODY_LIMIT = 20000
-IMG_MIN, IMG_MAX = 20_000, 4_500_000  # мелкие картинки — логотипы и подписи
+IMG_MIN, IMG_MAX = 20_000, 4_500_000  # small images are logos and signatures
 IMG_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
 
 
@@ -26,8 +26,8 @@ class ParsedMail:
     is_bulk: bool
     bulk_reason: str
     attachments: list[str] = field(default_factory=list)
-    images: list[tuple[str, bytes]] = field(default_factory=list)  # (тип, данные)
-    invite: dict | None = None  # приглашение из text/calendar или .ics (ics.py)
+    images: list[tuple[str, bytes]] = field(default_factory=list)  # (type, data)
+    invite: dict | None = None  # invite from text/calendar or .ics (ics.py)
 
     @property
     def sender(self) -> str:
@@ -40,7 +40,7 @@ def _header(msg: EmailMessage, name: str) -> str:
     try:
         v = msg.get(name)
         return str(v).strip() if v is not None else ""
-    except Exception:  # битая кодировка заголовка
+    except Exception:  # broken header encoding
         raw = msg.get_all(name, failobj=[""])
         return str(raw[0]).strip()
 
@@ -69,10 +69,10 @@ def _part_text(part) -> str:
 
 
 def _strip_quotes(text: str) -> str:
-    """Убирает цитату предыдущей переписки (строки с > и «... написал:»)."""
+    """Removes the quoted earlier conversation (lines with > and "... wrote:")."""
     out = []
     for line in text.splitlines():
-        if re.match(r"^\s*(On .+ wrote:|.+ (написал|пишет)\(?а?\)?:)\s*$", line):
+        if re.match(r"^\s*(On .+ wrote:|.+ (написал|пишет)\(?а?\)?:)\s*$", line):  # matches Russian and English quote headers
             break
         if line.lstrip().startswith(">"):
             continue
@@ -98,12 +98,12 @@ def parse(raw: bytes, collect_images: bool = True) -> ParsedMail:
             body = html_to_text(body)
     body = _strip_quotes(body)
     if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + "\n…[обрезано]"
+        body = body[:BODY_LIMIT] + "\n…[truncated]"
 
     attachments, images = [], []
     invite = None
     try:
-        for p in msg.walk():  # приглашение бывает и вложением, и частью multipart/alternative
+        for p in msg.walk():  # an invite can be an attachment or part of multipart/alternative
             if not p.is_multipart() and ics.is_ics_part(p.get_content_type(), p.get_filename()):
                 invite = ics.parse_ics(p.get_payload(decode=True) or b"")
                 if invite:
@@ -121,7 +121,7 @@ def parse(raw: bytes, collect_images: bool = True) -> ParsedMail:
             data = a.get_payload(decode=True) or b""
         except Exception:
             data = b""
-        attachments.append(f"{name} ({len(data) // 1024} КБ)")
+        attachments.append(f"{name} ({len(data) // 1024} KB)")
         if collect_images and ctype in IMG_EXT and IMG_MIN <= len(data) <= IMG_MAX and len(images) < 4:
             images.append((ctype, data))
 
@@ -138,7 +138,7 @@ def parse(raw: bytes, collect_images: bool = True) -> ParsedMail:
 
     return ParsedMail(
         from_name=from_name.strip(), from_addr=from_addr.strip().lower(),
-        subject=_header(msg, "Subject") or "(без темы)", body=body,
+        subject=_header(msg, "Subject") or "(no subject)", body=body,
         message_id=_header(msg, "Message-ID"),
         list_unsubscribe=lu, list_unsubscribe_post=lu_post,
         is_bulk=bool(reasons), bulk_reason=", ".join(reasons),

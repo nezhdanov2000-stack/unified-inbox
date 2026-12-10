@@ -10,7 +10,7 @@ ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.mail_collector
 Environment=PYTHONUNBUFFERED=1
 Restart=always
 RestartSec=10
-# нет настроенных ящиков (код 2) — не перезапускать по кругу
+# no mailboxes configured (code 2) — do not restart in a loop
 RestartPreventExitStatus=2
 
 [Install]

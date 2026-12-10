@@ -1,21 +1,21 @@
-"""Сборщик почты: IMAP IDLE для каждого ящика из MAIL_ACCOUNTS (см. mail_accounts.py).
+"""Mail collector: IMAP IDLE for each mailbox from MAIL_ACCOUNTS (see mail_accounts.py).
 
-- Папка открывается только для чтения (EXAMINE), письма читаются через BODY.PEEK:
-  ничего не помечается прочитанным, не перемещается и не удаляется.
-- Хранит UIDVALIDITY и последний обработанный UID; при первом запуске
-  старые письма пропускает.
-- Тип письма: «банк» (СМС Сбера, пересланные себе с темой SBER; K PLUS от KBank) —
-  без Claude, важность 1, статус «увидено», без уведомления (bank.py); «промо» (Gmail: Промоакции/Соцсети) — без вызова Claude, важность 1,
-  попадает в дневную сводку; «рассылка» (List-Unsubscribe/List-Id/Precedence) —
-  оценивается Claude с подсказкой; остальное — «письмо».
-- Дальше общий конвейер: строка во «Входящие» → debounce по отправителю →
-  claude -p → уведомление.
-- Ответы, подтверждённые Глебом (очередь outbox), уходят через SMTP того ящика,
-  куда пришло письмо (mail_send.py).
-- Команды почты из листа «Исходящие» («в корзину», «прочитано», «переместить»,
-  «в архив») — только со статусом «подтверждено», поиск — после второго (mail_commands.py).
+- The folder is opened read-only (EXAMINE), emails are read with BODY.PEEK:
+  nothing is marked as read, moved or deleted.
+- Stores UIDVALIDITY and the last processed UID; on the first run
+  old emails are skipped.
+- Email kind: "bank" (Sber text messages forwarded to himself with subject SBER; K PLUS from KBank):
+  no Claude, importance 1, status "seen", no notification (bank.py); "promo" (Gmail: Promotions/Social): no Claude call, importance 1,
+  goes to the daily digest; "newsletter" (List-Unsubscribe/List-Id/Precedence):
+  evaluated by Claude with a hint; everything else is "email".
+- Then the shared pipeline: row in "Inbox" → debounce by sender →
+  claude -p → notification.
+- Replies confirmed by Gleb (outbox queue) go out via SMTP of the mailbox
+  the email came to (mail_send.py).
+- Mail commands from the "Outbox" sheet ("trash", "read", "move",
+  "archive"): only with status "confirmed"; searches only after a second one (mail_commands.py).
 
-Запуск: .venv/bin/python -m inbox.mail_collector [--check]
+Run: .venv/bin/python -m inbox.mail_collector [--check]
 """
 import argparse
 import asyncio
@@ -42,34 +42,34 @@ from .pipeline import Incoming, Pipeline
 
 log = logging.getLogger("mail")
 
-IDLE_RESTART = 9 * 60          # переоткрывать IDLE до таймаутов Gmail/NAT
+IDLE_RESTART = 9 * 60          # reopen IDLE before Gmail/NAT timeouts
 FULL_FETCH_MAX = 15 * 1024 * 1024
-PARTIAL_BYTES = 1024 * 1024    # у огромных писем берём только первый мегабайт
+PARTIAL_BYTES = 1024 * 1024    # for huge emails take only the first megabyte
 PROMO_QUERY = "category:promotions OR category:social"
-# Отдельный таймаут на установку TCP: у imap.mail.ru один из адресов в DNS не отвечает,
-# с общим таймаутом 60 с каждое подключение ждало минуту перед вторым адресом.
+# Separate TCP connect timeout: one of imap.mail.ru's DNS addresses does not answer;
+# with the shared 60 s timeout every connection waited a minute before trying the second address.
 TIMEOUT = SocketTimeout(connect=10, read=60)
-SENT_POLL = 5 * 60             # как часто смотреть «Отправленные» (ответы → «отвечено»)
-SENT_LOOKBACK_DAYS = 3         # при первом запуске: ответы за последние дни
+SENT_POLL = 5 * 60             # how often to check Sent (replies → "answered")
+SENT_LOOKBACK_DAYS = 3         # on the first run: replies from the last days
 _MSGID = re.compile(r"<[^<>\s]+>")
 
 
 def _ts(idate) -> int:
-    """INTERNALDATE -> unix time. IMAPClient отдаёт местное время без пояса (normalise_times):
-    naive datetime — это местное время, а не UTC (раньше отсюда был сдвиг на +7 ч)."""
+    """INTERNALDATE -> unix time. IMAPClient returns local time without a zone (normalise_times):
+    a naive datetime is local time, not UTC (this used to cause a +7 h shift)."""
     if isinstance(idate, datetime):
         return int(idate.timestamp())
     return int(time.time())
 
 
 def _otp_preset(subject: str) -> dict:
-    return {"importance": 2, "summary": f"Письмо с одноразовым кодом: {subject}"[:300],
-            "reason": "одноразовый код (скрыт), без оценки Claude"}
+    return {"importance": 2, "summary": f"Email with a one-time code: {subject}"[:300],
+            "reason": "one-time code (hidden), not evaluated by Claude"}
 
 
 def _promo_preset(pm: ParsedMail, category: str) -> dict:
     return {"importance": 1, "summary": pm.subject[:300],
-            "reason": f"промо (Gmail: {category}), без оценки Claude"}
+            "reason": f"promo (Gmail: {category}), not evaluated by Claude"}
 
 
 class Mailbox(threading.Thread):
@@ -77,20 +77,20 @@ class Mailbox(threading.Thread):
                  own_addrs: set[str] = frozenset()):
         super().__init__(name=f"mail-{acc.name}", daemon=True)
         self.acc, self.pipe, self.loop, self.stop = acc, pipe, loop, stop
-        self.own_addrs = set(own_addrs) or {acc.user.lower()}  # свои ящики: пересланные СМС Сбера
+        self.own_addrs = set(own_addrs) or {acc.user.lower()}  # own mailboxes: forwarded Sber text messages
         self.log = logging.getLogger(f"mail.{acc.name}")
-        self.conn = None  # своя SQLite-сессия: соединения нельзя делить между потоками
+        self.conn = None  # own SQLite session: connections can't be shared between threads
         self.sent_folder: str | None = None
         self.next_sent = 0.0
 
-    # ---------- состояние ----------
+    # ---------- state ----------
     def _kv(self, k, default=None):
         return db.kv_get(self.conn, f"mail:{self.acc.name}:{k}", default)
 
     def _kv_set(self, k, v):
         db.kv_set(self.conn, f"mail:{self.acc.name}:{k}", v)
 
-    # ---------- жизненный цикл ----------
+    # ---------- lifecycle ----------
     def run(self):
         self.conn = db.connect()
         delay = 10
@@ -99,17 +99,17 @@ class Mailbox(threading.Thread):
                 self.session()
                 delay = 10
             except LoginError as e:
-                # неверный пароль: долбить нельзя — Google временно блокирует вход
-                self.log.error("Не пускает в ящик (%s). Проверьте логин и пароль приложения. Повтор через 30 мин.",
+                # wrong password: don't hammer, Google temporarily blocks sign-in
+                self.log.error("Mailbox login refused (%s). Check the login and app password. Retrying in 30 min.",
                                str(e)[:200])
                 self.stop.wait(1800)
             except (IMAPClientError, OSError, socket.error, ssl.SSLError, TimeoutError) as e:
-                self.log.warning("Соединение прервано: %s: %s. Переподключение через %d с",
+                self.log.warning("Connection lost: %s: %s. Reconnecting in %d s",
                                  type(e).__name__, str(e)[:200], delay)
                 self.stop.wait(delay)
                 delay = min(delay * 2, 300)
             except Exception:
-                self.log.exception("Неожиданная ошибка, переподключение через %d с", delay)
+                self.log.exception("Unexpected error, reconnecting in %d s", delay)
                 self.stop.wait(delay)
                 delay = min(delay * 2, 300)
 
@@ -125,15 +125,15 @@ class Mailbox(threading.Thread):
             uidnext = int(info.get(b"UIDNEXT", 0)) or (max(c.search(["ALL"]) or [0]) + 1)
             if str(uidvalidity) != self._kv("uidvalidity"):
                 if self._kv("uidvalidity"):
-                    self.log.warning("UIDVALIDITY сменился — начинаю отсчёт заново, старые письма не трогаю")
+                    self.log.warning("UIDVALIDITY changed: starting over, old emails are left alone")
                 self._kv_set("uidvalidity", uidvalidity)
                 self._kv_set("last_uid", uidnext - 1)
-                self.log.info("Первый запуск: старые письма пропускаю, отсчёт с UID %d", uidnext - 1)
+                self.log.info("First run: skipping old emails, starting from UID %d", uidnext - 1)
             if not c.has_capability("IDLE"):
-                raise IMAPClientError("сервер не поддерживает IDLE")
+                raise IMAPClientError("server does not support IDLE")
             self.sent_folder = self.find_sent(c)
-            self.log.info("Подключён к %s/%s, жду писем (IDLE); ответы смотрю в %s", self.acc.host,
-                          self.acc.folder, self.sent_folder or "— (папка «Отправленные» не найдена)")
+            self.log.info("Connected to %s/%s, waiting for emails (IDLE); checking replies in %s", self.acc.host,
+                          self.acc.folder, self.sent_folder or "— (Sent folder not found)")
 
             while not self.stop.is_set():
                 if self.sent_folder and time.monotonic() >= self.next_sent:
@@ -151,13 +151,13 @@ class Mailbox(threading.Thread):
                 finally:
                     c.idle_done()
 
-    # ---------- новые письма ----------
+    # ---------- new emails ----------
     def fetch_new(self, c: IMAPClient, uidvalidity: int):
         last = int(self._kv("last_uid", 0))
         uids = sorted(u for u in c.search(["UID", f"{last + 1}:*"]) if u > last)
         if not uids:
             return
-        self.log.info("Новых писем: %d", len(uids))
+        self.log.info("New emails: %d", len(uids))
         for i in range(0, len(uids), 20):
             chunk = uids[i:i + 20]
             items = ["RFC822.SIZE", "INTERNALDATE"]
@@ -169,7 +169,7 @@ class Mailbox(threading.Thread):
                 try:
                     promo = set(c.search(["UID", f"{chunk[0]}:{chunk[-1]}", "X-GM-RAW", PROMO_QUERY]))
                 except IMAPClientError as e:
-                    self.log.warning("Не удалось узнать категории Gmail: %s", e)
+                    self.log.warning("Could not get Gmail categories: %s", e)
             for uid in chunk:
                 if uid not in meta:
                     continue
@@ -188,29 +188,29 @@ class Mailbox(threading.Thread):
         try:
             pm = parse(raw, collect_images=not is_promo)
         except Exception as e:
-            self.log.exception("Не разобралось письмо UID %d", uid)
-            pm = ParsedMail(from_name="", from_addr="?", subject="(не удалось разобрать письмо)",
-                            body=f"[ошибка разбора: {type(e).__name__}]", message_id="",
+            self.log.exception("Could not parse email UID %d", uid)
+            pm = ParsedMail(from_name="", from_addr="?", subject="(could not parse the email)",
+                            body=f"[parse error: {type(e).__name__}]", message_id="",
                             list_unsubscribe="", list_unsubscribe_post="", is_bulk=False, bulk_reason="")
 
-        kind = "промо" if is_promo else ("рассылка" if pm.is_bulk else "письмо")
+        kind = "promo" if is_promo else ("newsletter" if pm.is_bulk else "email")
         bank_name = bank.detect(pm.from_addr, pm.subject, self.own_addrs)
         is_code = otp.is_otp(pm.subject, pm.body)
         if is_code:
-            # код не должен попасть ни в таблицу, ни к Claude, ни в бот; картинки тоже не храним
+            # the code must not reach the sheet, Claude or the bot; images are not kept either
             pm.subject, pm.body, pm.images = otp.mask(pm.subject), otp.mask(pm.body), []
-            kind = "код"
+            kind = "code"
         if bank_name:
             pm.images = []
             kind = bank.KIND
         images = self.save_images(uid, ts, pm)
         notes = []
         if pm.attachments:
-            notes.append("[вложения: " + "; ".join(pm.attachments[:10]) + "]")
+            notes.append("[attachments: " + "; ".join(pm.attachments[:10]) + "]")
         if size > FULL_FETCH_MAX:
-            notes.append(f"[письмо {size // (1024 * 1024)} МБ, прочитано начало]")
+            notes.append(f"[email {size // (1024 * 1024)} MB, only the beginning was read]")
 
-        text = f"Тема: {pm.subject}"
+        text = f"Subject: {pm.subject}"
         if pm.body:
             text += f"\n\n{pm.body}"
         inc = Incoming(
@@ -236,33 +236,33 @@ class Mailbox(threading.Thread):
             },
             preset=(bank.preset(bank_name, pm.subject) if bank_name else
                     _otp_preset(pm.subject) if is_code else
-                    _promo_preset(pm, "Промоакции/Соцсети") if is_promo and not config.MAIL_EVALUATE_PROMO else None),
+                    _promo_preset(pm, "Promotions/Social") if is_promo and not config.MAIL_EVALUATE_PROMO else None),
         )
         fut = asyncio.run_coroutine_threadsafe(self.pipe.ingest(inc), self.loop)
         fut.result(timeout=180)
 
-    # ---------- «Отправленные»: ответы ----------
+    # ---------- Sent: replies ----------
     def find_sent(self, c: IMAPClient) -> str | None:
         if self.acc.sent_folder:
             return self.acc.sent_folder
         try:
             return c.find_special_folder(SENT_FOLDER)
         except IMAPClientError as e:
-            self.log.warning("Не нашёл папку «Отправленные»: %s", e)
+            self.log.warning("Sent folder not found: %s", e)
             return None
 
     def check_sent(self, c: IMAPClient) -> None:
-        """Новые письма в «Отправленных» → по In-Reply-To/References отметить «отвечено».
+        """New emails in Sent → mark "answered" by In-Reply-To/References.
 
-        Папка открывается только для чтения, письма читаются через BODY.PEEK (только заголовки).
-        В конце снова выбирается основная папка.
+        The folder is opened read-only, emails are read with BODY.PEEK (headers only).
+        At the end the main folder is selected again.
         """
         try:
             info = c.select_folder(self.sent_folder, readonly=True)
             uidvalidity = str(info[b"UIDVALIDITY"])
             last = int(self._kv("sent_last_uid", 0))
             if uidvalidity != self._kv("sent_uidvalidity"):
-                # первый запуск: отсчёт с текущего конца папки + ответы за последние дни
+                # first run: start from the current end of the folder + replies from the last days
                 uidnext = int(info.get(b"UIDNEXT", 0)) or (max(c.search(["ALL"]) or [0]) + 1)
                 last = uidnext - 1
                 since = (datetime.now() - timedelta(days=SENT_LOOKBACK_DAYS)).date()
@@ -305,36 +305,36 @@ class Mailbox(threading.Thread):
 
 
 def check(accounts: list[Account]) -> int:
-    """Проверка входа: логин, папка, IDLE, сколько писем. Ничего не записывает."""
+    """Login check: login, folder, IDLE, number of emails. Writes nothing."""
     ok = True
     for acc in accounts:
         try:
             with IMAPClient(acc.host, port=acc.port, ssl=True, timeout=TIMEOUT) as c:
                 c.login(acc.user, acc.password)
                 info = c.select_folder(acc.folder, readonly=True)
-                print(f"{acc.name}: вход ок, {acc.folder}: {info[b'EXISTS']} писем, "
-                      f"IDLE: {'да' if c.has_capability('IDLE') else 'НЕТ'}")
+                print(f"{acc.name}: login OK, {acc.folder}: {info[b'EXISTS']} emails, "
+                      f"IDLE: {'yes' if c.has_capability('IDLE') else 'NO'}")
         except LoginError as e:
             ok = False
-            print(f"{acc.name}: НЕ ПУСКАЕТ — {str(e)[:200]}")
+            print(f"{acc.name}: LOGIN REFUSED — {str(e)[:200]}")
         except Exception as e:
             ok = False
-            print(f"{acc.name}: ошибка — {type(e).__name__}: {str(e)[:200]}")
+            print(f"{acc.name}: error — {type(e).__name__}: {str(e)[:200]}")
     return 0 if ok else 1
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true", help="только проверить вход в ящики")
+    ap.add_argument("--check", action="store_true", help="only check login to the mailboxes")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("imapclient").setLevel(logging.WARNING)
 
     accounts, errors = load_accounts()
     for e in errors:
-        log.error("Ящик пропущен — %s", e)
+        log.error("Mailbox skipped — %s", e)
     if not accounts:
-        log.error("Нет ни одного настроенного ящика (MAIL_ACCOUNTS и переменные ящиков в .env)")
+        log.error("No mailbox is configured (MAIL_ACCOUNTS and mailbox variables in .env)")
         sys.exit(2)
     if args.check:
         sys.exit(check(accounts))
@@ -346,12 +346,12 @@ def main():
 
     async def run():
         await pipe._sheets()
-        await mail_migrations.run(pipe, {a.name for a in accounts})  # до ящиков: новые письма уже с верным временем
+        await mail_migrations.run(pipe, {a.name for a in accounts})  # before the mailboxes: new emails already get the right time
         own = {a.user.strip().lower() for a in accounts}
         workers = [Mailbox(a, pipe, loop, stop, own) for a in accounts]
         for w in workers:
             w.start()
-        log.info("Почта: запущено ящиков %d (%s)", len(workers), ", ".join(a.name for a in accounts))
+        log.info("Mail: started %d mailboxes (%s)", len(workers), ", ".join(a.name for a in accounts))
         by_name = {a.name: a for a in accounts}
 
         async def send_reply(o: dict, target: dict) -> str:

@@ -1,9 +1,9 @@
-"""Действия с письмами по IMAP: в корзину, прочитано, переместить, в архив.
+"""Email actions over IMAP: trash, read, move, archive.
 
-Синхронные функции (из asyncio — через to_thread). Навсегда ничего не удаляется:
-письма только перемещаются (MOVE, а без него — COPY + \\Deleted + UID EXPUNGE
-именно этих писем). Если сервер не умеет ни MOVE, ни UIDPLUS, действие отказывается,
-чтобы не стирать чужие помеченные письма общим EXPUNGE.
+Synchronous functions (from asyncio via to_thread). Nothing is deleted for good:
+emails are only moved (MOVE, or without it COPY + \\Deleted + UID EXPUNGE
+of exactly these emails). If the server supports neither MOVE nor UIDPLUS, the action is refused,
+so that other flagged emails are not wiped by a general EXPUNGE.
 """
 import logging
 import shlex
@@ -20,7 +20,7 @@ log = logging.getLogger("mail.actions")
 
 TRASH_CMD, READ_CMD, MOVE_CMD, ARCHIVE_CMD = "trash", "read", "move", "archive"
 CHUNK = 500
-ARCHIVE_NAMES = ("Archive", "Архив", "Archives")
+ARCHIVE_NAMES = ("Archive", "Архив", "Archives")  # matches Russian and English folder names on the server
 
 
 @dataclass
@@ -28,7 +28,7 @@ class Found:
     folder: str
     uidvalidity: int
     uids: list[int]
-    samples: list[str] = field(default_factory=list)  # «от — тема» последних писем
+    samples: list[str] = field(default_factory=list)  # "from — subject" of the latest emails
 
 
 def connect(acc: Account) -> IMAPClient:
@@ -61,21 +61,21 @@ def _samples(c: IMAPClient, uids: list[int], n: int = 5) -> list[str]:
         if env.from_:
             a = env.from_[0]
             frm = _dec(a.name) or f"{_dec(a.mailbox)}@{_dec(a.host)}"
-        out.append(f"{frm} — {_dec(env.subject) or '(без темы)'}")
+        out.append(f"{frm} — {_dec(env.subject) or '(no subject)'}")
     return out
 
 
 def search(acc: Account, query: str, folder: str | None = None) -> Found:
-    """IMAP SEARCH (только чтение: папка открывается readonly)."""
-    query = " ".join(query.split())  # без переводов строк
+    """IMAP SEARCH (read-only: the folder is opened readonly)."""
+    query = " ".join(query.split())  # no line breaks
     folder = folder or acc.folder
     with connect(acc) as c:
         info = c.select_folder(folder, readonly=True)
         try:
             query.encode("ascii")
-            uids = c.search(query)  # как есть: работают скобки, OR, X-GM-RAW
+            uids = c.search(query)  # as is: parentheses, OR, X-GM-RAW work
         except UnicodeEncodeError:
-            # кириллица: по словам, чтобы imapclient отправил её литералами в UTF-8
+            # non-ASCII (e.g. Cyrillic): split into words so imapclient sends them as UTF-8 literals
             uids = c.search(shlex.split(query), charset="UTF-8")
         uids = sorted(int(u) for u in uids)
         return Found(folder, int(info[b"UIDVALIDITY"]), uids, _samples(c, uids))
@@ -93,26 +93,26 @@ def _dest(c: IMAPClient, action: str, arg: str, src: str) -> str:
     if action == TRASH_CMD:
         d = c.find_special_folder(TRASH)
         if not d:
-            raise RuntimeError("в ящике не найдена папка «Корзина»")
+            raise RuntimeError("Trash folder not found in the mailbox")
         return d
     if action == ARCHIVE_CMD:
-        # Gmail: архив — «Вся почта» (письмо просто уходит из «Входящих»)
+        # Gmail: archive is "All Mail" (the email just leaves INBOX)
         d = c.find_special_folder(ARCHIVE) or c.find_special_folder(ALL)
         if not d:
             names = {name.lower(): name for _, _, name in c.list_folders()}
             d = next((names[n.lower()] for n in ARCHIVE_NAMES if n.lower() in names), None)
         if not d:
-            raise RuntimeError("в ящике нет папки архива — используйте «переместить» с именем папки")
+            raise RuntimeError("no archive folder in the mailbox; use \"move\" with a folder name")
         return d
     if action == MOVE_CMD:
         want = (arg or "").strip()
         if not want:
-            raise RuntimeError("не указана папка (колонка «текст»)")
+            raise RuntimeError("no folder given (\"text\" column)")
         folders = [name for _, _, name in c.list_folders()]
         if want not in folders:
             low = [f for f in folders if f.lower() == want.lower()]
             if len(low) != 1:
-                raise RuntimeError(f"папки «{want}» нет в ящике (новые папки не создаю)")
+                raise RuntimeError(f"folder \"{want}\" does not exist in the mailbox (new folders are not created)")
             want = low[0]
         return want
     raise ValueError(action)
@@ -124,23 +124,23 @@ def _move(c: IMAPClient, uids: list[int], dest: str) -> None:
             c.move(uids[i:i + CHUNK], dest)
         return
     if not c.has_capability("UIDPLUS"):
-        raise RuntimeError("сервер не умеет MOVE и UIDPLUS: безопасно переместить нельзя")
+        raise RuntimeError("server supports neither MOVE nor UIDPLUS: cannot move safely")
     for i in range(0, len(uids), CHUNK):
         part = uids[i:i + CHUNK]
-        c.copy(part, dest)  # исключение — письма остаются на месте
+        c.copy(part, dest)  # on exception the emails stay in place
         c.delete_messages(part)
-        c.uid_expunge(part)  # только эти письма
+        c.uid_expunge(part)  # only these emails
 
 
 def apply(acc: Account, action: str, folder: str, uidvalidity: int, uids: list[int], arg: str = "") -> tuple[list[int], str]:
-    """Выполняет действие над письмами, которые ещё лежат в папке. → (обработанные uid, куда/что)."""
+    """Runs the action on emails still in the folder. → (processed uids, destination)."""
     with connect(acc) as c:
         dest = "" if action == READ_CMD else _dest(c, action, arg, folder)
         if dest and dest == folder:
-            raise RuntimeError(f"письма уже в «{dest}»")
+            raise RuntimeError(f"the emails are already in \"{dest}\"")
         info = c.select_folder(folder)
         if int(info[b"UIDVALIDITY"]) != int(uidvalidity):
-            raise RuntimeError("папка ящика пересоздана (UIDVALIDITY сменился): найдите письма заново")
+            raise RuntimeError("the mailbox folder was recreated (UIDVALIDITY changed): find the emails again")
         present: list[int] = []
         for i in range(0, len(uids), CHUNK):
             part = uids[i:i + CHUNK]
@@ -153,5 +153,5 @@ def apply(acc: Account, action: str, folder: str, uidvalidity: int, uids: list[i
                 c.add_flags(present[i:i + CHUNK], [SEEN])
         else:
             _move(c, present, dest)
-    log.info("%s: %s %d писем из «%s»%s", acc.name, action, len(present), folder, f" → «{dest}»" if dest else "")
+    log.info("%s: %s %d emails from \"%s\"%s", acc.name, action, len(present), folder, f" → \"{dest}\"" if dest else "")
     return present, dest

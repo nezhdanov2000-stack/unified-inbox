@@ -1,6 +1,6 @@
 [Unit]
 Description=Unified inbox: nightly cleanup of seen/answered rows and media
-# после загрузки сеть может появиться не сразу: до 5 попыток за час
+# after boot the network may not be up right away: up to 5 attempts per hour
 StartLimitIntervalSec=1h
 StartLimitBurst=5
 

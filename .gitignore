@@ -1,11 +1,11 @@
-# секреты
+# secrets
 .env
 secrets/
 *.session
 *.session-journal
 service_account*.json
 
-# данные и медиа
+# data and media
 data/
 data-test/
 
@@ -14,11 +14,11 @@ data-test/
 __pycache__/
 *.pyc
 
-# файлы редакторов (vim-своп от .env содержит секреты)
+# editor files (a vim swap file of .env contains secrets)
 *.swp
 *.swo
 *~
 .*.sw?
 
-# node (мост WhatsApp)
+# node (WhatsApp bridge)
 node_modules/

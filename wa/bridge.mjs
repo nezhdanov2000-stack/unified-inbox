@@ -1,20 +1,20 @@
-// Мост WhatsApp (Baileys) для inbox.wa_collector. ТОЛЬКО ЧТЕНИЕ.
+// WhatsApp bridge (Baileys) for inbox.wa_collector. READ-ONLY.
 //
-// Ничего не отправляет: ни сообщений, ни «прочитано», ни «печатает», статус «в сети»
-// не включает (markOnlineOnConnect: false). В коде нет вызовов sendMessage,
-// readMessages, sendPresenceUpdate и запросов повторной загрузки медиа у телефона.
+// Sends nothing: no messages, no "read", no "typing", never sets "online"
+// (markOnlineOnConnect: false). The code has no calls to sendMessage,
+// readMessages, sendPresenceUpdate and no media re-upload requests to the phone.
 //
-// Режимы:
-//   node wa/bridge.mjs --login              вход по QR-коду (интерактивно, в терминале)
-//   node wa/bridge.mjs --since <unix_ts>    работа под inbox.wa_collector
+// Modes:
+//   node wa/bridge.mjs --login              log in with a QR code (interactive, in the terminal)
+//   node wa/bridge.mjs --since <unix_ts>    run under inbox.wa_collector
 //
-// Протокол с Python: stdout — только JSON-строки, по одной на событие:
+// Protocol with Python: stdout carries only JSON lines, one per event:
 //   {"type":"ready","me":...}
 //   {"type":"message", id, jid, sender, ts, text, media_kind, media_desc, download}
-//   {"type":"media", id, path | error}        — после скачивания (если download=true)
-//   {"type":"outgoing", jid, ts, text}       — то, что Глеб написал с телефона (для контекста)
-//   {"type":"stopped", reason, code, fatal}  — соединение закрыто окончательно
-// Логи Baileys идут в stderr.
+//   {"type":"media", id, path | error}        — after the download (if download=true)
+//   {"type":"outgoing", jid, ts, text}       — what Gleb wrote from his phone (for context)
+//   {"type":"stopped", reason, code, fatal}  — connection closed for good
+// Baileys logs go to stderr.
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ const MEDIA_DIR = path.join(DATA_DIR, 'media')
 const CONTACTS_FILE = path.join(DATA_DIR, 'wa_contacts.json')
 const PID_FILE = path.join(DATA_DIR, 'wa_bridge.pid')
 const MAX_DOWNLOAD = Number(env('MAX_DOWNLOAD_MB', '50')) * 1024 * 1024
-// Сетевые обрывы: ограниченное число повторов, потом остановка (никаких бесконечных переподключений)
+// Network drops: a limited number of retries, then stop (no endless reconnects)
 const MAX_NET_RETRIES = Number(env('WA_MAX_RECONNECTS', '6'))
 
 const args = process.argv.slice(2)
@@ -47,23 +47,23 @@ const logger = pino({ level: env('WA_LOG_LEVEL', 'warn') }, pino.destination(2))
 const out = obj => process.stdout.write(JSON.stringify(obj) + '\n')
 const info = msg => process.stderr.write(`[wa] ${msg}\n`)
 
-// ---------- один процесс на сессию ----------
-// Два подключения с одними ключами WhatsApp считает подменой (440) — не допускаем.
+// ---------- one process per session ----------
+// WhatsApp treats two connections with the same keys as a takeover (440) — do not allow it.
 function takePidLock () {
   fs.mkdirSync(DATA_DIR, { recursive: true })
   try {
     const pid = Number(fs.readFileSync(PID_FILE, 'utf8'))
     if (pid && pid !== process.pid) {
-      try { process.kill(pid, 0); return pid } catch { /* процесса нет */ }
+      try { process.kill(pid, 0); return pid } catch { /* no such process */ }
     }
-  } catch { /* файла нет */ }
+  } catch { /* no file */ }
   fs.writeFileSync(PID_FILE, String(process.pid))
   const release = () => { try { if (Number(fs.readFileSync(PID_FILE, 'utf8')) === process.pid) fs.unlinkSync(PID_FILE) } catch {} }
   process.on('exit', release)
   return 0
 }
 
-// ---------- контакты (имена из адресной книги телефона) ----------
+// ---------- contacts (names from the phone's address book) ----------
 let contacts = {}
 try { contacts = JSON.parse(fs.readFileSync(CONTACTS_FILE, 'utf8')) } catch {}
 let contactsDirty = false
@@ -105,34 +105,34 @@ function senderName (m, jid) {
 
 async function download (m, id, kind, content, ts) {
   const size = mediaSize(content)
-  if (size > MAX_DOWNLOAD) return out({ type: 'media', id, error: `не скачан, ${Math.round(size / 1048576)} МБ` })
-  const day = new Date(ts * 1000).toLocaleDateString('sv-SE') // YYYY-MM-DD, локальная дата
+  if (size > MAX_DOWNLOAD) return out({ type: 'media', id, error: `not downloaded, ${Math.round(size / 1048576)} MB` })
+  const day = new Date(ts * 1000).toLocaleDateString('sv-SE') // YYYY-MM-DD, local date
   const dir = path.join(MEDIA_DIR, day)
   fs.mkdirSync(dir, { recursive: true })
   const safe = id.replace(/[^A-Za-z0-9_-]/g, '_')
   const file = path.join(dir, `wa_${safe}${extFor(kind, content)}`)
   try {
-    // без reuploadRequest: не просим телефон перезалить медиа (это был бы исходящий запрос)
+    // no reuploadRequest: do not ask the phone to re-upload media (that would be an outgoing request)
     const buf = await downloadMediaMessage(m, 'buffer', {}, { logger })
     fs.writeFileSync(file, buf)
     out({ type: 'media', id, path: path.relative(ROOT, file) })
   } catch (e) {
-    out({ type: 'media', id, error: `не удалось скачать: ${String(e?.message || e).slice(0, 150)}` })
+    out({ type: 'media', id, error: `download failed: ${String(e?.message || e).slice(0, 150)}` })
   }
 }
 
 function onMessage (m, myIds) {
   const rawJid = m.key?.remoteJid
-  if (!isPersonal(rawJid)) return // группы, каналы, статусы, рассылки, боты
+  if (!isPersonal(rawJid)) return // groups, channels, statuses, broadcasts, bots
   const jid = jidNormalizedUser(rawJid)
   const ts = Number(m.messageTimestamp || 0) || Math.floor(Date.now() / 1000)
-  if (ts < SINCE) return // старое (история/догонялка) — не трогаем
+  if (ts < SINCE) return // old (history / catch-up) — leave it
   const content = normalizeMessageContent(m.message)
-  if (!content) return // не расшифровалось или служебное
+  if (!content) return // not decrypted or a service message
   const d = describe(content)
   if (!d) return
   if (m.key.fromMe) {
-    if (myIds.has(jid)) return // «заметки себе»
+    if (myIds.has(jid)) return // "notes to self"
     return out({ type: 'outgoing', jid, ts, text: d.text || d.desc || `[${d.kind}]` })
   }
   if (myIds.has(jid)) return
@@ -144,27 +144,27 @@ function onMessage (m, myIds) {
   if (d.download) download(m, id, d.kind, content, ts)
 }
 
-// ---------- соединение ----------
+// ---------- connection ----------
 const FATAL = {
-  [DisconnectReason.loggedOut]: 'устройство отвязано (вышли из WhatsApp на этом устройстве или удалили его в «Связанных устройствах»)',
-  [DisconnectReason.forbidden]: 'WhatsApp запретил доступ (403) — возможна блокировка или ограничение',
-  [DisconnectReason.connectionReplaced]: 'сессию перехватило другое подключение с теми же ключами (440)',
-  [DisconnectReason.multideviceMismatch]: 'несовпадение мультиустройства (411)',
-  [DisconnectReason.badSession]: 'повреждена сессия (500)',
+  [DisconnectReason.loggedOut]: 'device unlinked (logged out of WhatsApp on this device or removed it in "Linked devices")',
+  [DisconnectReason.forbidden]: 'WhatsApp denied access (403) — possibly a ban or a restriction',
+  [DisconnectReason.connectionReplaced]: 'the session was taken over by another connection with the same keys (440)',
+  [DisconnectReason.multideviceMismatch]: 'multi-device mismatch (411)',
+  [DisconnectReason.badSession]: 'session is corrupted (500)',
 }
 
 async function main () {
   const other = takePidLock()
   if (other) {
-    info(`уже запущен другой процесс моста (pid ${other}). Остановите службу: systemctl --user stop inbox-whatsapp`)
-    out({ type: 'stopped', reason: 'already_running', code: 0, fatal: true, text: `уже запущен pid ${other}` })
+    info(`another bridge process is already running (pid ${other}). Stop the service: systemctl --user stop inbox-whatsapp`)
+    out({ type: 'stopped', reason: 'already_running', code: 0, fatal: true, text: `already running, pid ${other}` })
     process.exit(3)
   }
   fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 })
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
   const registered = !!state.creds.registered || !!state.creds.me?.id
   if (!LOGIN && !registered) {
-    out({ type: 'stopped', reason: 'not_logged_in', code: 0, fatal: true, text: 'WhatsApp не подключён: нужен вход по QR' })
+    out({ type: 'stopped', reason: 'not_logged_in', code: 0, fatal: true, text: 'WhatsApp is not connected: QR login needed' })
     process.exit(2)
   }
 
@@ -173,27 +173,27 @@ async function main () {
     auth: state,
     logger,
     browser: Browsers.ubuntu('Chrome'),
-    markOnlineOnConnect: false, // не светимся «в сети», уведомления остаются на телефоне
+    markOnlineOnConnect: false, // do not show as "online", notifications stay on the phone
     syncFullHistory: false,
-    // shouldSyncHistoryMessage по умолчанию: начальная синхронизация (нужна для соответствия
-    // LID ↔ номер, без неё сессия нестабильна), без полной истории. Старые сообщения
-    // из неё не обрабатываются: messaging-history.set берём только ради имён контактов.
+    // shouldSyncHistoryMessage default: initial sync (needed for the LID <-> number
+    // mapping, the session is unstable without it), no full history. Old messages
+    // from it are not processed: messaging-history.set is used only for contact names.
     fireInitQueries: true,
     generateHighQualityLinkPreview: false,
     autoConnect: false,
     reconnect: ({ statusCode, initiatedBy, attempt, isLoggedIn }) => {
       if (stopping || initiatedBy === 'local') return false
-      if (statusCode === DisconnectReason.restartRequired) return 0 // штатно сразу после сканирования QR
+      if (statusCode === DisconnectReason.restartRequired) return 0 // normal right after scanning the QR
       let why = null
       if (FATAL[statusCode]) why = ['fatal', FATAL[statusCode]]
-      else if (!isLoggedIn) why = [LOGIN ? 'login_failed' : 'qr_requested', 'устройство не привязано (QR не отсканирован или сессия недействительна)']
-      else if (attempt > MAX_NET_RETRIES) why = ['network', `связь потеряна, ${MAX_NET_RETRIES} попыток переподключения не помогли`]
+      else if (!isLoggedIn) why = [LOGIN ? 'login_failed' : 'qr_requested', 'device not linked (QR not scanned or the session is invalid)']
+      else if (attempt > MAX_NET_RETRIES) why = ['network', `connection lost, ${MAX_NET_RETRIES} reconnect attempts did not help`]
       if (why) {
         setImmediate(() => stop(why[0], statusCode, why[1], LOGIN ? 1 : 2))
         return false
       }
       const delay = Math.min(300000, 5000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 1000)
-      info(`соединение прервано (${statusCode ?? 'сеть'}), попытка ${attempt}/${MAX_NET_RETRIES} через ${Math.round(delay / 1000)} с`)
+      info(`connection dropped (${statusCode ?? 'network'}), attempt ${attempt}/${MAX_NET_RETRIES} in ${Math.round(delay / 1000)} s`)
       return delay
     },
   })
@@ -213,21 +213,21 @@ async function main () {
 
   sock.ev.on('connection.update', async u => {
     if (u.qr) {
-      if (!LOGIN) return stop('qr_requested', 0, 'WhatsApp просит новый вход по QR — сессия больше не действует', 2)
-      process.stderr.write('\nСканируйте QR: WhatsApp на телефоне → Настройки → Связанные устройства → Привязка устройства\n\n')
+      if (!LOGIN) return stop('qr_requested', 0, 'WhatsApp asks for a new QR login — the session is no longer valid', 2)
+      process.stderr.write('\nScan the QR: WhatsApp on the phone → Settings → Linked devices → Link a device\n\n')
       process.stderr.write(await QRCode.toString(u.qr, { type: 'terminal', small: true }))
     }
     if (u.connection === 'open') {
       const me = sock.user || {}
       myIds = new Set([me.id, me.lid].filter(Boolean).map(jidNormalizedUser))
-      info(`подключено как ${phoneOf(jidNormalizedUser(me.id || '')) || me.id}`)
+      info(`connected as ${phoneOf(jidNormalizedUser(me.id || '')) || me.id}`)
       if (LOGIN) {
-        info('Вход выполнен. Жду 20 с, пока пройдёт начальная синхронизация...')
+        info('Logged in. Waiting 20 s for the initial sync...')
         await saveCreds()
         stopping = true
-        // закрываем сокет без logout: устройство остаётся привязанным
+        // close the socket without logout: the device stays linked
         setTimeout(() => sock.destroy().finally(() => {
-          info('Готово, сессия сохранена. Запускайте: systemctl --user start inbox-whatsapp')
+          info('Done, the session is saved. Now run: systemctl --user start inbox-whatsapp')
           process.exit(0)
         }), 20000)
         return
@@ -236,7 +236,7 @@ async function main () {
     }
     if (u.connection === 'close' && !stopping) {
       const err = u.lastDisconnect?.error
-      info(`соединение закрыто: ${err?.output?.statusCode ?? ''} ${String(err?.message || '').slice(0, 150)}`)
+      info(`connection closed: ${err?.output?.statusCode ?? ''} ${String(err?.message || '').slice(0, 150)}`)
     }
   })
 
@@ -244,7 +244,7 @@ async function main () {
     if (LOGIN) return
     if (type !== 'notify' && type !== 'append') return
     for (const m of messages) {
-      try { onMessage(m, myIds) } catch (e) { info(`ошибка разбора сообщения: ${e?.message || e}`) }
+      try { onMessage(m, myIds) } catch (e) { info(`message parse error: ${e?.message || e}`) }
     }
   })
 
@@ -254,20 +254,20 @@ async function main () {
       sock.destroy().catch(() => {}).finally(() => process.exit(0))
     })
   }
-  // Python закрыл stdin — значит, родитель умер; выходим, чтобы не висеть сиротой
+  // Python closed stdin — the parent died; exit so we do not hang as an orphan
   if (!LOGIN) process.stdin.on('end', () => { stopping = true; sock.destroy().finally(() => process.exit(0)) }).resume()
 
   try {
     await sock.connect()
   } catch (e) {
-    // политика отказалась переподключаться — stop() уже вызван; это страховка
+    // the policy refused to reconnect — stop() was already called; this is a safety net
     const code = e?.output?.statusCode
-    stop(FATAL[code] ? 'fatal' : 'network', code, FATAL[code] || `не удалось подключиться: ${String(e?.message || e).slice(0, 150)}`, LOGIN ? 1 : 2)
+    stop(FATAL[code] ? 'fatal' : 'network', code, FATAL[code] || `could not connect: ${String(e?.message || e).slice(0, 150)}`, LOGIN ? 1 : 2)
   }
 }
 
 main().catch(e => {
-  info(`ошибка: ${e?.stack || e}`)
+  info(`error: ${e?.stack || e}`)
   out({ type: 'stopped', reason: 'crash', code: 0, fatal: true, text: String(e?.message || e).slice(0, 200) })
   process.exit(1)
 })

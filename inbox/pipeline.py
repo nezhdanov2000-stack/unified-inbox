@@ -1,14 +1,14 @@
-"""Общий конвейер для всех сборщиков: строка → таблица → debounce → оценка → уведомление.
+"""Shared pipeline for all collectors: row → sheet → debounce → evaluation → notification.
 
-Сборщик (Telegram, почта, дальше WhatsApp/LINE) только превращает входящее
-в запись `Incoming` и вызывает `ingest()`. Всё остальное одинаково:
-  1. запись в локальную БД и сразу строка во «Входящие» (оценка: «не оценено»);
-  2. debounce по `chat_key`: несколько сообщений подряд → один вызов claude -p;
-  3. результат обновляет те же строки, создаётся уведомление для бота;
-  4. при ошибке строка остаётся «не оценено», повтор раз в RETRY_INTERVAL.
+A collector (Telegram, mail, WhatsApp, LINE) only turns incoming data into
+an `Incoming` record and calls `ingest()`. Everything else is the same:
+  1. write to the local DB and right away a row in "Inbox" (evaluation: "pending");
+  2. debounce by `chat_key`: several messages in a row → one claude -p call;
+  3. the result updates the same rows, and a notification is created for the bot;
+  4. on error the row stays "pending" and is retried every RETRY_INTERVAL.
 
-Каждый процесс обслуживает только свои источники (`sources`), чтобы
-два сервиса не оценивали одни и те же строки.
+Each process serves only its own sources (`sources`), so that
+two services do not evaluate the same rows.
 """
 import asyncio
 import json
@@ -25,32 +25,32 @@ from .sheets import TEXT_LIMIT, Sheets, with_retry
 
 log = logging.getLogger("pipeline")
 
-NOT_EVALUATED = "не оценено"
-EVALUATED = "оценено"
-ANSWERED = "отвечено"
-# уведомление по строкам, на которые уже ответили: повторы и сводка не нужны,
-# бот уберёт кнопку и переведёт в done
+NOT_EVALUATED = "pending"
+EVALUATED = "evaluated"
+ANSWERED = "answered"
+# notification for rows that were already answered: no repeats or digest needed,
+# the bot removes the button and moves it to done
 NOTIF_ANSWERED = "answered"
 
 
 @dataclass
 class Incoming:
-    id: str                 # уникальный: tg:<chat>:<msg>, gmail-main:<uidvalidity>:<uid>
+    id: str                 # unique: tg:<chat>:<msg>, gmail-main:<uidvalidity>:<uid>
     source: str             # telegram / gmail-main / ...
-    chat_key: str           # по нему debounce и группировка в один вызов
+    chat_key: str           # used for debounce and grouping into one call
     sender: str
     text: str
     ts: int
     chat_id: int = 0
     msg_id: int = 0
-    kind: str | None = None          # личное / письмо / рассылка / промо
+    kind: str | None = None          # personal / email / newsletter / promo
     media_kind: str | None = None
     media_text: str | None = None
     media_path: str | None = None
     frames: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    # если задано — Claude не вызывается (например, промо): {importance, summary, reason};
-    # необязательно: status (сразу, например «увидено»), notify=False — без уведомления, панели и сводки
+    # if set, Claude is not called (e.g. promo): {importance, summary, reason};
+    # optional: status (set right away, e.g. "seen"), notify=False means no notification, panel or digest
     preset: dict | None = None
 
 
@@ -67,7 +67,7 @@ def lesson_str(lesson) -> str:
 
 
 def row_fields(r) -> dict:
-    """Строка БД -> поля листа «Входящие»."""
+    """DB row -> fields of the "Inbox" sheet."""
     text = r["text"] or ""
     if r["media_text"]:
         text = (text + "\n" if text else "") + r["media_text"]
@@ -93,14 +93,14 @@ def row_fields(r) -> dict:
 
 
 def meeting_fields(r) -> dict:
-    """Колонки «встреча», «варианты», «анализ встречи»."""
+    """Columns "meeting", "options", "meeting analysis"."""
     keys = r.keys() if hasattr(r, "keys") else r
     data = db.loads(r["meeting"], None) if "meeting" in keys else None
     if not data:
         return {"meeting": mtg.NO_MEETING if r["eval_status"] == EVALUATED else "",
                 "meeting_options": "", "meeting_analysis": ""}
     a = data.get("analysis") or {}
-    return {"meeting": a.get("status") or "неясно",
+    return {"meeting": a.get("status") or "unclear",
             "meeting_options": json.dumps(a.get("options") or [], ensure_ascii=False),
             "meeting_analysis": mtg.analysis_text(data.get("meeting") or {}, a)}
 
@@ -120,13 +120,13 @@ class Pipeline:
     def _src_sql(self) -> tuple[str, list[str]]:
         return f"source IN ({','.join('?' * len(self.sources))})", sorted(self.sources)
 
-    # ---------- таблица ----------
+    # ---------- sheet ----------
     async def _sheets(self) -> Sheets | None:
         if self.sheets is None:
             try:
                 self.sheets = await asyncio.to_thread(Sheets)
             except Exception as e:
-                log.error("Google Таблица недоступна: %s", e)
+                log.error("Google Sheet is unavailable: %s", e)
                 return None
         return self.sheets
 
@@ -142,21 +142,21 @@ class Pipeline:
             if r["sheet_synced"] and only:
                 fields = {k: v for k, v in fields.items() if k in only or k == "id"}
             elif r["sheet_synced"]:
-                fields.pop("status", None)  # статус меняют бот и Глеб
+                fields.pop("status", None)  # status is changed by the bot and Gleb
             try:
                 await asyncio.to_thread(with_retry, s.upsert_inbox, fields)
                 self.conn.execute("UPDATE messages SET sheet_synced=1 WHERE id=?", (mid,))
             except Exception as e:
-                log.error("Не записалось в таблицу %s: %s", mid, e)
+                log.error("Failed to write to the sheet %s: %s", mid, e)
 
-    # ---------- приём ----------
+    # ---------- intake ----------
     def exists(self, msg_id: str) -> bool:
         return self.conn.execute("SELECT 1 FROM messages WHERE id=?", (msg_id,)).fetchone() is not None
 
     async def ingest(self, m: Incoming, *, schedule: bool = True) -> bool:
-        """Записывает сообщение и строку в таблицу. False, если такое уже есть."""
+        """Stores the message and a sheet row. False if it already exists."""
         if m.source not in self.sources:
-            raise ValueError(f"источник {m.source} не обслуживается этим конвейером")
+            raise ValueError(f"source {m.source} is not served by this pipeline")
         p = m.preset or {}
         with db.tx(self.conn):
             cur = self.conn.execute(
@@ -168,8 +168,8 @@ class Pipeline:
                  m.media_kind, m.media_text, m.media_path, json.dumps(m.frames),
                  json.dumps(m.meta, ensure_ascii=False) if m.meta else None,
                  EVALUATED if p else NOT_EVALUATED, p.get("importance"), p.get("summary"), p.get("reason"),
-                 p.get("topic"), p.get("category") or ("прочее" if p else None),
-                 p.get("status") or "новое", db.now()),
+                 p.get("topic"), p.get("category") or ("other" if p else None),
+                 p.get("status") or "new", db.now()),
             )
             if cur.rowcount == 0:
                 return False
@@ -177,8 +177,8 @@ class Pipeline:
                 row = dict(self.conn.execute("SELECT * FROM messages WHERE id=?", (m.id,)).fetchone())
                 self.add_notification([row], {"importance": p["importance"], "summary": p.get("summary", ""),
                                               "reason": p.get("reason", ""), "lesson": None, "draft": None})
-        log.info("Новое %s от %s (%s)%s", m.id, m.sender, m.kind or m.media_kind or "текст",
-                 f" — без оценки: {p.get('reason')}" if p else "")
+        log.info("New %s from %s (%s)%s", m.id, m.sender, m.kind or m.media_kind or "text",
+                 f" — no evaluation: {p.get('reason')}" if p else "")
         await self.sync_rows([m.id])
         if schedule and not p:
             self.schedule(m.chat_key)
@@ -217,7 +217,7 @@ class Pipeline:
         self.first_seen.pop(chat_key, None)
         await self.evaluate_chat(chat_key)
 
-    # ---------- оценка ----------
+    # ---------- evaluation ----------
     async def evaluate_chat(self, chat_key: str) -> None:
         lock = self.chat_locks.setdefault(chat_key, asyncio.Lock())
         async with lock:
@@ -233,7 +233,7 @@ class Pipeline:
                 try:
                     context = await self.context_fn(chat_key, rows)
                 except Exception as e:
-                    log.warning("Нет контекста для %s: %s", chat_key, e)
+                    log.warning("No context for %s: %s", chat_key, e)
             pend = pending.open_for_chat(self.conn, chat_key)
             try:
                 async with self.claude_sem:
@@ -242,15 +242,15 @@ class Pipeline:
             except Exception as e:
                 self.conn.execute(
                     f"UPDATE messages SET eval_attempts=eval_attempts+1 WHERE id IN ({','.join('?' * len(ids))})", ids)
-                log.error("Оценка не удалась для %s (%d сообщ.): %s", chat_key, len(ids), e)
+                log.error("Evaluation failed for %s (%d msgs): %s", chat_key, len(ids), e)
                 return
 
             if pend and res.get("pending_choice"):
                 agreed = pending.choose(self.conn, pend["id"], res["pending_choice"])
-                if agreed:  # собеседник подтвердил слот: в панели «Поставить в календарь?»
+                if agreed:  # the other side confirmed a slot: panel shows "Add to calendar?"
                     res["importance"] = max(res["importance"], 3)
-                    res["summary"] = f"✅ Подтвердил {pending.slot_str(agreed['slot'])}. {res['summary']}"[:500]
-                    log.info("Встреча %s: подтверждён слот %s", chat_key, pending.slot_str(agreed["slot"]))
+                    res["summary"] = f"✅ Confirmed {pending.slot_str(agreed['slot'])}. {res['summary']}"[:500]
+                    log.info("Meeting %s: slot confirmed %s", chat_key, pending.slot_str(agreed["slot"]))
             meeting_json = None
             if res.get("meeting") and res["meeting"].get("action") == "cancel":
                 analysis = mtg.cancel_analysis(res["meeting"])
@@ -258,7 +258,7 @@ class Pipeline:
                 meeting_json = json.dumps({"meeting": res["meeting"], "analysis": analysis}, ensure_ascii=False)
             elif res.get("meeting"):
                 analysis = await self.analyze_meeting(chat_key, rows, res["meeting"])
-                res["importance"] = max(res["importance"], 3)  # встреча — не ниже «среднего»
+                res["importance"] = max(res["importance"], 3)  # a meeting is at least "medium"
                 res["draft"] = mtg.draft_of(analysis) or res["draft"]
                 meeting_json = json.dumps({"meeting": res["meeting"], "analysis": analysis}, ensure_ascii=False)
 
@@ -272,31 +272,31 @@ class Pipeline:
                          res["draft"], res.get("topic"), res.get("category"), meeting_json, mid),
                     )
                 self.add_notification(rows, res)
-            if res.get("payment_claim"):  # «я оплатил» → строка payment_claimed в «Обмен»
+            if res.get("payment_claim"):  # "I paid" → payment_claimed row in "Exchange"
                 try:
                     exchange.payment_claimed(self.conn, rows[-1], res["payment_claim"], res.get("summary") or "")
                 except Exception as e:
-                    log.error("Строка payment_claimed не создалась: %s", e)
-            log.info("Оценено %s: важность %s — %s", ids, res["importance"], res["summary"])
+                    log.error("Failed to create payment_claimed row: %s", e)
+            log.info("Evaluated %s: importance %s — %s", ids, res["importance"], res["summary"])
             await self.sync_rows(ids, only={"importance", "reason", "summary", "lesson", "draft", "eval",
                                             "meeting", "meeting_options", "meeting_analysis"})
 
     async def analyze_meeting(self, chat_key: str, rows: list[dict], meeting: dict) -> dict:
-        """Сверка с календарём + второй вызов Sonnet. Ошибка не мешает оценке: статус «неясно»."""
+        """Calendar check + a second Sonnet call. An error does not block evaluation: status "unclear"."""
         try:
             async with self.claude_sem:
                 a = await mtg.analyze(rows, meeting)
-            log.info("Встреча %s: %s, вариантов %d", chat_key, a["status"], len(a["options"]))
+            log.info("Meeting %s: %s, %d options", chat_key, a["status"], len(a["options"]))
             return a
         except Exception as e:
-            log.error("Анализ встречи не удался для %s: %s", chat_key, e)
+            log.error("Meeting analysis failed for %s: %s", chat_key, e)
             return mtg.failed(e)
 
     def add_notification(self, rows: list[dict], res: dict) -> None:
         imp = res["importance"]
         icon = {5: "🔴", 4: "🟠", 3: "🟡", 2: "⚪", 1: "⚪"}[imp]
         last = rows[-1]
-        kind = f" · {last['kind']}" if last.get("kind") in ("рассылка", "промо") else ""
+        kind = f" · {last['kind']}" if last.get("kind") in ("newsletter", "promo") else ""
         texts = []
         for r in rows:
             t = (r["text"] or "").strip()
@@ -309,27 +309,27 @@ class Pipeline:
             quote = quote[:600] + "…"
         body = [f"{icon} {imp} · {last['source']}{kind} · {last['sender']}", res["summary"] or ""]
         if quote:
-            body += ["", f"«{quote}»"]
-        body += ["", f"Почему: {res['reason']}"]
+            body += ["", f'"{quote}"']
+        body += ["", f"Why: {res['reason']}"]
         if res.get("lesson"):
-            body.append(f"📅 Занятие: {lesson_str(res['lesson'])}")
+            body.append(f"📅 Lesson: {lesson_str(res['lesson'])}")
         if res.get("draft"):
-            body += ["", f"✍️ Черновик (сам не отправляется):\n{res['draft']}"]
+            body += ["", f"✍️ Draft (not sent automatically):\n{res['draft']}"]
         state = "pending" if imp >= 3 else "digest"
         ids = [r["id"] for r in rows]
         answered = self.conn.execute(
             f"SELECT COUNT(*) FROM messages WHERE id IN ({','.join('?' * len(ids))}) AND status=?",
             (*ids, ANSWERED)).fetchone()[0]
         if answered == len(ids):
-            state = NOTIF_ANSWERED  # Глеб ответил раньше, чем закончилась оценка
+            state = NOTIF_ANSWERED  # Gleb replied before the evaluation finished
         self.conn.execute(
             "INSERT INTO notifications(message_ids, importance, body, state, next_at, created_at) VALUES(?,?,?,?,?,?)",
             (json.dumps([r["id"] for r in rows]), imp, "\n".join(body), state, db.now(), db.now()),
         )
 
-    # ---------- «отвечено» ----------
+    # ---------- "answered" ----------
     async def mark_answered(self, ids: list[str]) -> list[str]:
-        """Статус «отвечено» строкам и стоп повторам их уведомлений. Возвращает изменённые id."""
+        """Sets "answered" on rows and stops repeats of their notifications. Returns changed ids."""
         if not ids:
             return []
         q = ",".join("?" * len(ids))
@@ -347,24 +347,24 @@ class Pipeline:
                 if ch & set(db.loads(n["message_ids"], [])):
                     self.conn.execute("UPDATE notifications SET state=?, next_at=NULL WHERE id=?",
                                       (NOTIF_ANSWERED, n["id"]))
-        log.info("Отвечено: %s", changed)
+        log.info("Answered: %s", changed)
         s = await self._sheets()
         if s is not None:
             try:
                 await asyncio.to_thread(with_retry, s.set_status, changed, ANSWERED)
             except Exception as e:
-                log.error("Статус «отвечено» не записался в таблицу: %s", e)
+                log.error("Failed to write \"answered\" status to the sheet: %s", e)
         return changed
 
     async def mark_chat_answered(self, chat_key: str, until_ts: int) -> list[str]:
-        """Глеб написал в чат: всё входящее в нём до этого момента — «отвечено»."""
+        """Gleb wrote in the chat: everything incoming there up to now is "answered"."""
         ids = [r[0] for r in self.conn.execute(
             "SELECT id FROM messages WHERE chat_key=? AND ts<=? AND status!=?", (chat_key, until_ts, ANSWERED))]
         return await self.mark_answered(ids)
 
-    # ---------- фон ----------
+    # ---------- background ----------
     def resume(self) -> None:
-        """Неоценённое с прошлого запуска — в очередь."""
+        """Queue whatever was left unevaluated since the last run."""
         where, args = self._src_sql()
         for (key,) in self.conn.execute(
                 f"SELECT DISTINCT chat_key FROM messages WHERE eval_status=? AND {where}", (NOT_EVALUATED, *args)):
@@ -383,12 +383,12 @@ class Pipeline:
                     t = self.timers.get(key)
                     if not key or (t and not t.done()) or self.processing.get(key):
                         continue
-                    log.info("Повторная оценка %s", key)
+                    log.info("Re-evaluating %s", key)
                     await self.evaluate_chat(key)
                 unsynced = [r[0] for r in self.conn.execute(
                     f"SELECT id FROM messages WHERE sheet_synced=0 AND {where} ORDER BY created_at LIMIT 50", args)]
                 if unsynced:
-                    log.info("Досылаю в таблицу %d строк", len(unsynced))
+                    log.info("Sending %d pending rows to the sheet", len(unsynced))
                     await self.sync_rows(unsynced)
             except Exception:
-                log.exception("Ошибка в цикле повторов")
+                log.exception("Error in the retry loop")

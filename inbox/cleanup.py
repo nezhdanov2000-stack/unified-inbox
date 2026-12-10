@@ -1,16 +1,16 @@
-"""Ночная чистка (systemd-таймер, 3:00).
+"""Nightly cleanup (systemd timer, 3:00).
 
-Удаляет из листа «Входящие» строки со статусом «увидено» или «отвечено»,
-которые старше KEEP_DAYS (7) дней, вместе с их файлами в data/media/
-и записями в локальной БД. Строки с любым другим статусом
-(новое, прочитано, пусто) не трогает.
+Deletes rows with status "seen", "answered" or "trashed" from the "Inbox" sheet
+that are older than KEEP_DAYS (7) days, together with their files in data/media/
+and their records in the local DB. Rows with any other status
+(new, read, empty) are left alone.
 
-Статус берётся из таблицы: Глеб может сам поставить там «отвечено».
+The status is taken from the sheet: Gleb can set "answered" there himself.
 
-Другие листы («Исходящие», «Обмен», «Контакты») и таблицы exchange / contacts /
-pending_meetings в базе чистка не трогает: работает только с листом «Входящие».
+Other sheets ("Outbox", "Exchange", "Contacts") and the exchange / contacts /
+pending_meetings tables in the DB are not touched: cleanup works only with the "Inbox" sheet.
 
-Запуск: .venv/bin/python -m inbox.cleanup [--dry-run] [--days N]
+Run: .venv/bin/python -m inbox.cleanup [--dry-run] [--days N]
 """
 import argparse
 import json
@@ -25,7 +25,7 @@ from .sheets import INBOX, INBOX_FIELDS, Sheets, with_retry
 
 log = logging.getLogger("cleanup")
 
-DONE_STATUSES = {"увидено", "отвечено", "в корзине"}
+DONE_STATUSES = {"seen", "answered", "trashed"}
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -37,7 +37,7 @@ def _parse_time(s: str) -> float | None:
 
 
 def _media_files(row: dict | None, sheet_media: str) -> list[Path]:
-    """Файлы сообщения: само медиа и кадры видео. Только внутри data/media/."""
+    """Files of a message: the media itself and video frames. Only inside data/media/."""
     raw = []
     if row:
         raw.append(row["media_path"])
@@ -58,7 +58,7 @@ def _media_files(row: dict | None, sheet_media: str) -> list[Path]:
 
 
 def _row_ranges(rows: list[int]) -> list[tuple[int, int]]:
-    """Номера строк (1-based) -> непрерывные диапазоны, снизу вверх."""
+    """Row numbers (1-based) -> contiguous ranges, bottom up."""
     ranges = []
     for r in sorted(rows):
         if ranges and r == ranges[-1][1] + 1:
@@ -73,12 +73,12 @@ def run(days: int, dry_run: bool) -> int:
     conn = db.connect()
     sheets = Sheets()
     ws = sheets.ws(INBOX)
-    if ws.title != INBOX:  # защита: «Обмен» и «Контакты» чистка не трогает никогда
-        raise RuntimeError(f"чистка ждёт лист «{INBOX}», а открыт «{ws.title}»")
+    if ws.title != INBOX:  # guard: cleanup never touches "Exchange" or "Contacts"
+        raise RuntimeError(f"cleanup expects sheet \"{INBOX}\", but \"{ws.title}\" is open")
 
     values = with_retry(ws.get_all_values)
     if not values:
-        log.info("Лист «%s» пуст", INBOX)
+        log.info("Sheet \"%s\" is empty", INBOX)
         return 0
     hdr = values[0]
     try:
@@ -86,15 +86,15 @@ def run(days: int, dry_run: bool) -> int:
         c_status = hdr.index(INBOX_FIELDS["status"])
         c_time = hdr.index(INBOX_FIELDS["time"])
     except ValueError as e:
-        log.error("В листе «%s» нет нужной колонки: %s", INBOX, e)
+        log.error("Sheet \"%s\" lacks a required column: %s", INBOX, e)
         return 1
     c_media = hdr.index(INBOX_FIELDS["media"]) if INBOX_FIELDS["media"] in hdr else None
 
     def cell(line, i):
         return line[i].strip() if i is not None and i < len(line) else ""
 
-    # 1) строки таблицы
-    targets: dict[int, str] = {}       # номер строки -> id
+    # 1) sheet rows
+    targets: dict[int, str] = {}       # row number -> id
     files: list[Path] = []
     ids: list[str] = []
     for n, line in enumerate(values[1:], start=2):
@@ -111,7 +111,7 @@ def run(days: int, dry_run: bool) -> int:
         ids.append(mid)
         files += _media_files(row, cell(line, c_media))
 
-    # 2) записи только в БД (в таблицу не попали или уже удалены оттуда руками)
+    # 2) records only in the DB (never reached the sheet or were deleted there by hand)
     in_sheet = {cell(line, c_id) for line in values[1:]}
     for row in conn.execute(
         f"SELECT * FROM messages WHERE status IN ({','.join('?' * len(DONE_STATUSES))}) AND ts < ?",
@@ -122,19 +122,19 @@ def run(days: int, dry_run: bool) -> int:
             files += _media_files(row, "")
 
     files = list(dict.fromkeys(f for f in files if f.exists()))
-    log.info("К удалению: %d строк в таблице, %d записей в БД, %d файлов (старше %d дн.)%s",
-             len(targets), len(ids), len(files), days, " — пробный прогон" if dry_run else "")
+    log.info("To delete: %d sheet rows, %d DB records, %d files (older than %d days)%s",
+             len(targets), len(ids), len(files), days, " — dry run" if dry_run else "")
     for n, mid in sorted(targets.items()):
-        log.info("  строка %d: %s", n, mid)
+        log.info("  row %d: %s", n, mid)
     if dry_run or not ids:
         return 0
 
-    # 3) удаление строк: сначала убеждаемся, что таблицу не пересортировали
+    # 3) delete rows: first make sure the sheet was not re-sorted
     if targets:
         col = with_retry(ws.col_values, c_id + 1)
         moved = [n for n, mid in targets.items() if n > len(col) or col[n - 1] != mid]
         if moved:
-            log.error("Строки сдвинулись с момента чтения (%d шт.), ничего не удаляю — повторю завтра", len(moved))
+            log.error("Rows moved since reading (%d), deleting nothing; will retry tomorrow", len(moved))
             return 1
         requests = [
             {"deleteDimension": {"range": {"sheetId": ws.id, "dimension": "ROWS",
@@ -142,43 +142,43 @@ def run(days: int, dry_run: bool) -> int:
             for a, b in _row_ranges(list(targets))
         ]
         with_retry(sheets.sh.batch_update, {"requests": requests})
-        log.info("Удалено строк из «%s»: %d", INBOX, len(targets))
+        log.info("Rows deleted from \"%s\": %d", INBOX, len(targets))
 
-    # 4) файлы
+    # 4) files
     removed = 0
     for f in files:
         try:
             f.unlink()
             removed += 1
         except OSError as e:
-            log.warning("Не удалился %s: %s", f, e)
+            log.warning("Could not delete %s: %s", f, e)
     for d in sorted(config.MEDIA_DIR.iterdir() if config.MEDIA_DIR.exists() else [], reverse=True):
         if d.is_dir() and not any(d.iterdir()):
             d.rmdir()
-    log.info("Удалено файлов: %d", removed)
+    log.info("Files deleted: %d", removed)
 
-    # 5) локальная БД
+    # 5) local DB
     with db.tx(conn):
         for mid in ids:
             conn.execute("DELETE FROM messages WHERE id=?", (mid,))
-        # уведомления, все сообщения которых удалены и которые уже закрыты
+        # notifications whose messages are all deleted and which are already closed
         for n in conn.execute("SELECT id, message_ids FROM notifications WHERE state IN ('acked','done')").fetchall():
             if set(db.loads(n["message_ids"], [])) <= set(ids):
                 conn.execute("DELETE FROM notifications WHERE id=?", (n["id"],))
-    log.info("Удалено записей из БД: %d", len(ids))
+    log.info("DB records deleted: %d", len(ids))
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--dry-run", action="store_true", help="только показать, что будет удалено")
+    ap.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
     ap.add_argument("--days", type=int, default=int(getattr(config, "KEEP_DAYS", 7)))
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     try:
         return run(args.days, args.dry_run)
     except Exception:
-        log.exception("Чистка упала")
+        log.exception("Cleanup failed")
         return 1
 
 
