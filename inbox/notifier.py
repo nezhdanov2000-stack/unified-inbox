@@ -346,6 +346,9 @@ class Bot:
         me = await self.call("getMe")
         log.info("Бот @%s запущен, владелец: %s", me["username"], self.owner or "не задан")
         await self.cleanup_old()
+        if self.owner and self.panel.st.get("msg_id"):
+            async with self.panel.lock:  # новая версия бота — сразу перерисовать панель
+                await self.panel.show()
         await asyncio.gather(self.poll_loop(), self.schedule_loop())
 
 
