@@ -1,10 +1,16 @@
 """Настройки из .env. Секреты читаются только отсюда и нигде не логируются."""
+import logging
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# httpx пишет в INFO полный URL запроса, а в URL Bot API лежит токен бота.
+# Глушим здесь: config импортируют все модули, так что ни один процесс его не выдаст.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 load_dotenv(ROOT / ".env")
 
 
