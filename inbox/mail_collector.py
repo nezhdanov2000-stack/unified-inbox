@@ -4,7 +4,8 @@
   ничего не помечается прочитанным, не перемещается и не удаляется.
 - Хранит UIDVALIDITY и последний обработанный UID; при первом запуске
   старые письма пропускает.
-- Тип письма: «промо» (Gmail: Промоакции/Соцсети) — без вызова Claude, важность 1,
+- Тип письма: «банк» (СМС Сбера, пересланные себе с темой SBER; K PLUS от KBank) —
+  без Claude, важность 1, статус «увидено», без уведомления (bank.py); «промо» (Gmail: Промоакции/Соцсети) — без вызова Claude, важность 1,
   попадает в дневную сводку; «рассылка» (List-Unsubscribe/List-Id/Precedence) —
   оценивается Claude с подсказкой; остальное — «письмо».
 - Дальше общий конвейер: строка во «Входящие» → debounce по отправителю →
@@ -34,7 +35,7 @@ from imapclient.imapclient import SENT as SENT_FOLDER
 from imapclient import IMAPClient, SocketTimeout
 from imapclient.exceptions import IMAPClientError, LoginError
 
-from . import config, db, mail_commands, mail_migrations, mail_send, otp, outbox
+from . import bank, config, db, mail_commands, mail_migrations, mail_send, otp, outbox
 from .mail_accounts import Account, load_accounts
 from .mail_parse import IMG_EXT, ParsedMail, parse
 from .pipeline import Incoming, Pipeline
@@ -72,9 +73,11 @@ def _promo_preset(pm: ParsedMail, category: str) -> dict:
 
 
 class Mailbox(threading.Thread):
-    def __init__(self, acc: Account, pipe: Pipeline, loop: asyncio.AbstractEventLoop, stop: threading.Event):
+    def __init__(self, acc: Account, pipe: Pipeline, loop: asyncio.AbstractEventLoop, stop: threading.Event,
+                 own_addrs: set[str] = frozenset()):
         super().__init__(name=f"mail-{acc.name}", daemon=True)
         self.acc, self.pipe, self.loop, self.stop = acc, pipe, loop, stop
+        self.own_addrs = set(own_addrs) or {acc.user.lower()}  # свои ящики: пересланные СМС Сбера
         self.log = logging.getLogger(f"mail.{acc.name}")
         self.conn = None  # своя SQLite-сессия: соединения нельзя делить между потоками
         self.sent_folder: str | None = None
@@ -191,11 +194,15 @@ class Mailbox(threading.Thread):
                             list_unsubscribe="", list_unsubscribe_post="", is_bulk=False, bulk_reason="")
 
         kind = "промо" if is_promo else ("рассылка" if pm.is_bulk else "письмо")
+        bank_name = bank.detect(pm.from_addr, pm.subject, self.own_addrs)
         is_code = otp.is_otp(pm.subject, pm.body)
         if is_code:
             # код не должен попасть ни в таблицу, ни к Claude, ни в бот; картинки тоже не храним
             pm.subject, pm.body, pm.images = otp.mask(pm.subject), otp.mask(pm.body), []
             kind = "код"
+        if bank_name:
+            pm.images = []
+            kind = bank.KIND
         images = self.save_images(uid, ts, pm)
         notes = []
         if pm.attachments:
@@ -226,7 +233,8 @@ class Mailbox(threading.Thread):
                 "list_unsubscribe": pm.list_unsubscribe, "list_unsubscribe_post": pm.list_unsubscribe_post,
                 "bulk_reason": pm.bulk_reason,
             },
-            preset=(_otp_preset(pm.subject) if is_code else
+            preset=(bank.preset(bank_name, pm.subject) if bank_name else
+                    _otp_preset(pm.subject) if is_code else
                     _promo_preset(pm, "Промоакции/Соцсети") if is_promo and not config.MAIL_EVALUATE_PROMO else None),
         )
         fut = asyncio.run_coroutine_threadsafe(self.pipe.ingest(inc), self.loop)
@@ -338,7 +346,8 @@ def main():
     async def run():
         await pipe._sheets()
         await mail_migrations.run(pipe, {a.name for a in accounts})  # до ящиков: новые письма уже с верным временем
-        workers = [Mailbox(a, pipe, loop, stop) for a in accounts]
+        own = {a.user.strip().lower() for a in accounts}
+        workers = [Mailbox(a, pipe, loop, stop, own) for a in accounts]
         for w in workers:
             w.start()
         log.info("Почта: запущено ящиков %d (%s)", len(workers), ", ".join(a.name for a in accounts))

@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 import httpx
 
 from . import config, db, outbox
+from .bank import KIND as BANK
 from .bot_replies import Replies
 from .panel import Panel, group_of, short_name
 from .sheets import Sheets, with_retry
@@ -133,9 +134,11 @@ class Bot:
     def digest_text(self) -> str:
         since = int((datetime.now() - timedelta(days=1)).timestamp())
         c = self.conn
-        got = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=?", (since,)).fetchone()[0]
-        answered = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND status='отвечено'",
-                             (since,)).fetchone()[0]
+        # банковские уведомления (bank.py) в сводку не входят
+        got = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND IFNULL(kind,'')!=?",
+                        (since, BANK)).fetchone()[0]
+        answered = c.execute("SELECT COUNT(*) FROM messages WHERE created_at>=? AND status='отвечено' "
+                             "AND IFNULL(kind,'')!=?", (since, BANK)).fetchone()[0]
         sent = c.execute("SELECT COUNT(*) FROM outbox WHERE status='sent' AND sent_at>=?", (since,)).fetchone()[0]
         cnt = [0, 0, 0]
         for i in self.panel.items():

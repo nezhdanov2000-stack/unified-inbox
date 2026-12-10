@@ -47,7 +47,8 @@ class Incoming:
     media_path: str | None = None
     frames: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    # если задано — Claude не вызывается (например, промо): {importance, summary, reason}
+    # если задано — Claude не вызывается (например, промо): {importance, summary, reason};
+    # необязательно: status (сразу, например «увидено»), notify=False — без уведомления, панели и сводки
     preset: dict | None = None
 
 
@@ -145,18 +146,18 @@ class Pipeline:
             cur = self.conn.execute(
                 """INSERT OR IGNORE INTO messages(id, source, chat_id, msg_id, chat_key, sender, text, ts, kind,
                    media_kind, media_text, media_path, frames, meta, eval_status, importance, summary, reason,
-                   topic, category, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   topic, category, status, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (m.id, m.source, m.chat_id, m.msg_id, m.chat_key, m.sender, m.text, m.ts, m.kind,
                  m.media_kind, m.media_text, m.media_path, json.dumps(m.frames),
                  json.dumps(m.meta, ensure_ascii=False) if m.meta else None,
                  EVALUATED if p else NOT_EVALUATED, p.get("importance"), p.get("summary"), p.get("reason"),
                  p.get("topic"), p.get("category") or ("прочее" if p else None),
-                 db.now()),
+                 p.get("status") or "новое", db.now()),
             )
             if cur.rowcount == 0:
                 return False
-            if p:
+            if p and p.get("notify", True):
                 row = dict(self.conn.execute("SELECT * FROM messages WHERE id=?", (m.id,)).fetchone())
                 self.add_notification([row], {"importance": p["importance"], "summary": p.get("summary", ""),
                                               "reason": p.get("reason", ""), "lesson": None, "draft": None})
