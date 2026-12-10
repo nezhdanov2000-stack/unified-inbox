@@ -74,6 +74,7 @@ class SelectTest(unittest.TestCase):
         text, kb = self.panel.render()
         names = self.names(kb)
         self.assertIn("☑️ Выбрать", names)
+        self.assertFalse(any("Прочитать неважное" in n for n in names))
         self.assertTrue(any(n == "1" for n in names))
         self.assertIn("Нажмите номер, чтобы открыть", text)
 
@@ -87,7 +88,8 @@ class SelectTest(unittest.TestCase):
         rows = [[b["text"] for b in r] for r in kb["inline_keyboard"]]
         self.assertEqual(rows[0], ["1", "2", "3", "4"])
         self.assertEqual(rows[1], ["5", "6", "7", "8"])
-        self.assertEqual(rows[2], ["Дальше ▶️"])  # на первой странице без «·»
+        self.assertEqual(rows[2], ["Дальше ▶️"])
+        self.assertEqual(rows[3], ["☑️ Выбрать"])  # на первой странице без «·»
         self.assertNotIn("·", self.names(kb))
         text, kb = self.press("p:pg:1")
         self.assertIn(["◀️ Назад"], [[b["text"] for b in r] for r in kb["inline_keyboard"]])

@@ -427,12 +427,8 @@ class Panel:
                     row.append(_btn(f"🗑 В корзину ({n_trash})", "p:st", RED))
                 kb.append(row)
             return "\n".join(lines), kb
-        low = sum(1 for i in shown if i.imp <= 2)
-        row = []
-        if low:
-            row.append(_btn(f"⚪ Прочитать неважное ({low})", "p:ra", GREEN))
-        row.append(_btn("☑️ Выбрать", "p:sm", BLUE))
-        kb.append(row)
+        # прочитать или убрать несколько — через «Выбрать»; «всё неважное» осталось только на главной
+        kb.append([_btn("☑️ Выбрать", "p:sm", BLUE)])
         kb.append([_btn("⬅️ На главную", "p:h"), _btn("🔄 Обновить", "p:u")])
         return "\n".join(lines), kb
 
@@ -938,9 +934,9 @@ class Panel:
                 if n and it:
                     self.flash(f"👁 Прочитано: {it.name}")
                 st["view"] = "list" if st.get("scope") else "home"
-            elif act == "ra":
-                scope = st.get("scope") if st["view"] == "list" else None
-                ids = [i.nid for i in self.in_scope(self.items(), scope) if i.imp <= 2]
+            elif act == "ra":  # кнопка на главной; со старых панелей может прийти и из списка
+                ids = [i.nid for i in self.items() if i.imp <= 2] if st["view"] != "list" else \
+                    [i.nid for i in self.in_scope(self.items(), st.get("scope")) if i.imp <= 2]
                 n = await self.bot.ack(ids)
                 self.flash(f"⚪ Неважное помечено прочитанным: {n}")
             elif act == "h":
