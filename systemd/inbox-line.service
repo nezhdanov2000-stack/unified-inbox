@@ -5,9 +5,9 @@ Description=Unified inbox: LINE collector (Chrome extension, chat list only, rea
 After=graphical-session.target network-online.target inbox-line-chrome.service
 Wants=inbox-line-chrome.service
 PartOf=graphical-session.target
-# закрыли вкладку LINE (код 1) — перезапуск, но не больше 3 раз за час
+# закрыли вкладку LINE (код 1) — перезапуск; лимит считает и ручные перезапуски
 StartLimitIntervalSec=3600
-StartLimitBurst=3
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -18,6 +18,8 @@ Restart=on-failure
 RestartSec=60
 # код 2: LINE разлогинил, Chrome закрылся, нет расширения или не виден список — уведомление ушло в бот
 RestartPreventExitStatus=2
+# SIGTERM только Python: драйвер Playwright должен дожить до штатного отключения
+KillMode=mixed
 TimeoutStopSec=30
 
 [Install]

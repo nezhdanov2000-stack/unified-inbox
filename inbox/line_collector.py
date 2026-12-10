@@ -65,19 +65,26 @@ def _sel(name: str, default: str) -> str:
     return os.getenv(f"LINE_SEL_{name}", "").strip() or default
 
 
-# Селекторы DOM расширения. Классы — CSS-модули вида chatlistItem-module__title__AbC12,
-# поэтому ищем по подстроке. Если LINE поменяет разметку: --probe и переопределить в .env.
+# Селекторы DOM расширения (сверены с LINE для Chrome, декабрь 2026). Классы — CSS-модули
+# вида chatlistItem-module__title_box__aDNJD: хэш на конце меняется от версии к версии,
+# поэтому ищем по подстроке без него. Поменяется разметка — --probe и LINE_SEL_* в .env.
+#   div.chatlist_item
+#     div.info
+#       strong.title_box > span.text (имя), span.member_count «(41)» — только у групп
+#       time.date
+#       div.description > p.text (превью)
+#       span.message_count «1» — непрочитанные
 SELECTORS = {
-    "item": _sel("ITEM", '[class*="chatlistItem"]:not([class*="chatlistItem"] [class*="chatlistItem"])'),
-    "name": _sel("NAME", '[class*="title"], [class*="name"]'),
-    "preview": _sel("PREVIEW", '[class*="text"], [class*="message"], [class*="desc"]'),
-    "time": _sel("TIME", '[class*="date"], [class*="time"]'),
-    "badge": _sel("BADGE", '[class*="badge"], [class*="unread"]'),
-    "group": _sel("GROUP", ""),   # отметка группы внутри элемента списка, если есть
-    "list": _sel("LIST", '[class*="chatlist"]'),
-    "login": _sel("LOGIN", 'input[type="password"], [class*="login"], [class*="qrcode"], [class*="qrCode"]'),
-    # открыт чат (есть поле ввода сообщения) — значит, кто-то открыл его руками
-    "room": _sel("ROOM", '[class*="chatroom"] textarea, [class*="chatroom"] [contenteditable="true"]'),
+    "item": _sel("ITEM", '[class*="chatlistItem-module__chatlist_item"]'),
+    "name": _sel("NAME", '[class*="chatlistItem-module__title_box"] [class*="chatlistItem-module__text"]'),
+    "preview": _sel("PREVIEW", '[class*="chatlistItem-module__description"]'),
+    "time": _sel("TIME", '[class*="chatlistItem-module__date"]'),
+    "badge": _sel("BADGE", '[class*="chatlistItem-module__message_count"]'),
+    "group": _sel("GROUP", '[class*="chatlistItem-module__member_count"]'),
+    "list": _sel("LIST", '[class*="chatlist-module__chatlist"]'),
+    "login": _sel("LOGIN", '[class*="loginPage-module"], [class*="loginQr-module"], [class*="loginForm-module"]'),
+    # открыт чат: в правой панели поле ввода (пустая панель — chatroom start_chat_box без него)
+    "room": _sel("ROOM", '[class*="chatroom-module"] textarea, [class*="chatroom-module"] [contenteditable="true"]'),
 }
 
 EXTRACT_JS = r"""
@@ -492,7 +499,7 @@ class LineCollector:
                           "LINE разлогинил: в расширении экран входа" if state == "login"
                           else "приложение LINE не загрузилось")
             else:
-                log.info("LINE вошёл сам, переключаю на список чатов")
+                log.info("LINE в аккаунте, открываю список чатов")
                 await show_chat_list(page)
 
             pending = asyncio.Event()
@@ -518,6 +525,7 @@ class LineCollector:
             await self.done.wait()
             obs.cancel()
             retry.cancel()
+            await asyncio.gather(obs, retry, return_exceptions=True)  # дождаться, пока задачи отпустят страницу
             reason, text = self.stop_reason or ("shutdown", "")
             if reason != "shutdown":
                 await self.report(reason, text)
@@ -534,7 +542,7 @@ class LineCollector:
         elif reason == "no_list":
             lines += ["Проверьте окно Chrome. Сверить разметку: python -m inbox.line_collector --probe"]
         else:
-            lines = [f"⚠️ LINE: {text}. systemd перезапустит сборщик (не больше 3 раз за час)."]
+            lines = [f"⚠️ LINE: {text}. systemd перезапустит сборщик (не больше 5 раз за час)."]
         await alert("\n".join(lines))
         db.kv_set(self.conn, "line_stopped", json.dumps({"reason": reason, "text": text, "at": db.now()},
                                                          ensure_ascii=False))
