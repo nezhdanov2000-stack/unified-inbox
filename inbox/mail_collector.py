@@ -232,6 +232,7 @@ class Mailbox(threading.Thread):
                 "gm_msgid": m.get(b"X-GM-MSGID"), "gm_thrid": m.get(b"X-GM-THRID"),
                 "list_unsubscribe": pm.list_unsubscribe, "list_unsubscribe_post": pm.list_unsubscribe_post,
                 "bulk_reason": pm.bulk_reason,
+                **({"invite": pm.invite} if pm.invite else {}),
             },
             preset=(bank.preset(bank_name, pm.subject) if bank_name else
                     _otp_preset(pm.subject) if is_code else

@@ -7,6 +7,8 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses
 
+from . import ics
+
 BODY_LIMIT = 20000
 IMG_MIN, IMG_MAX = 20_000, 4_500_000  # мелкие картинки — логотипы и подписи
 IMG_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
@@ -25,6 +27,7 @@ class ParsedMail:
     bulk_reason: str
     attachments: list[str] = field(default_factory=list)
     images: list[tuple[str, bytes]] = field(default_factory=list)  # (тип, данные)
+    invite: dict | None = None  # приглашение из text/calendar или .ics (ics.py)
 
     @property
     def sender(self) -> str:
@@ -98,6 +101,15 @@ def parse(raw: bytes, collect_images: bool = True) -> ParsedMail:
         body = body[:BODY_LIMIT] + "\n…[обрезано]"
 
     attachments, images = [], []
+    invite = None
+    try:
+        for p in msg.walk():  # приглашение бывает и вложением, и частью multipart/alternative
+            if not p.is_multipart() and ics.is_ics_part(p.get_content_type(), p.get_filename()):
+                invite = ics.parse_ics(p.get_payload(decode=True) or b"")
+                if invite:
+                    break
+    except Exception:
+        invite = None
     try:
         parts = list(msg.iter_attachments())
     except Exception:
@@ -130,5 +142,5 @@ def parse(raw: bytes, collect_images: bool = True) -> ParsedMail:
         message_id=_header(msg, "Message-ID"),
         list_unsubscribe=lu, list_unsubscribe_post=lu_post,
         is_bulk=bool(reasons), bulk_reason=", ".join(reasons),
-        attachments=attachments, images=images,
+        attachments=attachments, images=images, invite=invite,
     )

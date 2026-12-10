@@ -71,6 +71,14 @@ LINE_GROUPS = [x.strip() for x in (_get("LINE_GROUPS", "") or "").split(",") if 
 LINE_CDP_PORT = int(_get("LINE_CDP_PORT", "9333"))  # DevTools Chrome с LINE, только 127.0.0.1
 LINE_SCAN_SECONDS = int(_get("LINE_SCAN_SECONDS", "60"))  # страховочный опрос помимо MutationObserver
 
+# Google Календарь и таблица учеников (встречи: gcal.py, meeting.py)
+CALENDAR_PRIMARY_ID = _get("CALENDAR_PRIMARY_ID", "")
+CALENDAR_BUSY_IDS = [x.strip() for x in (_get("CALENDAR_BUSY_IDS", "") or "").split(",") if x.strip()]
+SPREADSHEET_STUDENTS_ID = _get("SPREADSHEET_STUDENTS_ID", "")
+MEET_EARLIEST = _get("MEET_EARLIEST", "08:00")
+MEET_LATEST = _get("MEET_LATEST", "21:00")
+MEET_TZ = "Asia/Bangkok"
+
 # Медиа
 WHISPER_MODEL = _get("WHISPER_MODEL", "small")
 MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))

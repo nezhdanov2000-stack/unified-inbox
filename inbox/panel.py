@@ -20,6 +20,7 @@ import re
 from datetime import datetime
 
 from . import db, mail_trash
+from . import meeting as mtg
 from .pipeline import lesson_str
 from .sheets import with_retry
 
@@ -108,6 +109,27 @@ def _btn(text, data, style=None):
     return b
 
 
+MEETING_KIND = {"lesson": "занятие", "interview": "собеседование", "personal": "встреча", "other": "встреча"}
+MEETING_ICON = {"свободно": "🟢", "конфликт": "🔴", "неясно": "⚪"}
+
+
+def meeting_block(data: dict) -> str:
+    """Блок «📅 Встреча» в карточке: что предлагают, что занято, варианты, пояс."""
+    m, a = data.get("meeting") or {}, data.get("analysis") or {}
+    st = a.get("status") or "неясно"
+    lines = [f"📅 <b>Встреча</b> · {MEETING_KIND.get(m.get('kind'), 'встреча')} · {MEETING_ICON.get(st, '')} {st}",
+             f"Предлагают: {e(mtg.proposed_str(m))}"]
+    if a.get("conflict_text"):
+        lines.append(f"Занято: {e(a['conflict_text'])}")
+    if a.get("tz_assumed"):
+        lines.append(f"Пояс: {e(a['tz_assumed'])} (уверенность: {e(a.get('tz_confidence') or '?')})")
+    if a.get("options"):
+        lines.append("Варианты (Бангкок): " + "; ".join(e(mtg.option_str(o)) for o in a["options"]))
+    if a.get("note"):
+        lines.append(f"<i>{e(a['note'])}</i>")
+    return "\n".join(lines)
+
+
 class Item:
     def __init__(self, n, msgs: list[dict]):
         self.nid = n["id"]
@@ -128,6 +150,7 @@ class Item:
             topic = words(subj or last.get("summary") or last.get("text") or "", 6)
         self.topic = topic
         self.name = short_name(last.get("sender") or "?")
+        self.meeting = next((d for m in reversed(msgs) if (d := db.loads(m.get("meeting"), None))), None)
 
     @property
     def short(self) -> str:
@@ -303,7 +326,8 @@ class Panel:
                 lines.append(f"\n{icon} <b>{title}</b>")
                 cur_group = g
             src = f"{src_icon(it.src)} " if cross else ""
-            lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {e(it.topic)}")
+            cal = "📅 " if it.meeting else ""
+            lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {cal}{e(it.topic)}")
             nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
         lines.append("\nНажмите номер, чтобы открыть 👇")
         if pages > 1:
@@ -333,7 +357,9 @@ class Panel:
         first_text = (it.msgs[0]["text"] or "").strip()
         if last.get("summary") and last["summary"].strip() not in first_text:
             lines += ["", f"💡 <i>{e(last['summary'])}</i>"]
-        if last.get("lesson"):
+        if it.meeting:
+            lines += ["", meeting_block(it.meeting)]
+        elif last.get("lesson"):
             lines.append(f"📅 <b>Занятие:</b> {e(lesson_str(last['lesson']))}")
         body = []
         for m in it.msgs:

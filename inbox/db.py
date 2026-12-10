@@ -104,6 +104,7 @@ MIGRATIONS = {
         "meta": "TEXT",       # JSON: тема, Message-ID, List-Unsubscribe и т.п.
         "topic": "TEXT",      # тема в 4–6 словах для панели бота
         "category": "TEXT",   # учёба / работа / ученики / личное / прочее (фильтры панели)
+        "meeting": "TEXT",    # JSON {meeting, analysis}: предложение встретиться и сверка с календарём
     },
 }
 

@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Awaitable, Callable
 
 from . import config, db
+from . import meeting as mtg
 from .evaluator import evaluate
 from .sheets import TEXT_LIMIT, Sheets, with_retry
 
@@ -86,7 +87,21 @@ def row_fields(r) -> dict:
         "draft": r["draft"],
         "eval": r["eval_status"],
         "kind": r["kind"],
+        **meeting_fields(r),
     }
+
+
+def meeting_fields(r) -> dict:
+    """Колонки «встреча», «варианты», «анализ встречи»."""
+    keys = r.keys() if hasattr(r, "keys") else r
+    data = db.loads(r["meeting"], None) if "meeting" in keys else None
+    if not data:
+        return {"meeting": mtg.NO_MEETING if r["eval_status"] == EVALUATED else "",
+                "meeting_options": "", "meeting_analysis": ""}
+    a = data.get("analysis") or {}
+    return {"meeting": a.get("status") or "неясно",
+            "meeting_options": json.dumps(a.get("options") or [], ensure_ascii=False),
+            "meeting_analysis": mtg.analysis_text(data.get("meeting") or {}, a)}
 
 
 class Pipeline:
@@ -227,18 +242,37 @@ class Pipeline:
                 log.error("Оценка не удалась для %s (%d сообщ.): %s", chat_key, len(ids), e)
                 return
 
+            meeting_json = None
+            if res.get("meeting"):
+                analysis = await self.analyze_meeting(chat_key, rows, res["meeting"])
+                res["importance"] = max(res["importance"], 3)  # встреча — не ниже «среднего»
+                res["draft"] = mtg.draft_of(analysis) or res["draft"]
+                meeting_json = json.dumps({"meeting": res["meeting"], "analysis": analysis}, ensure_ascii=False)
+
             with db.tx(self.conn):
                 for mid in ids:
                     self.conn.execute(
                         """UPDATE messages SET eval_status=?, importance=?, summary=?, reason=?,
-                           lesson=?, draft=?, topic=?, category=? WHERE id=?""",
+                           lesson=?, draft=?, topic=?, category=?, meeting=? WHERE id=?""",
                         (EVALUATED, res["importance"], res["summary"], res["reason"],
                          json.dumps(res["lesson"], ensure_ascii=False) if res["lesson"] else None,
-                         res["draft"], res.get("topic"), res.get("category"), mid),
+                         res["draft"], res.get("topic"), res.get("category"), meeting_json, mid),
                     )
                 self.add_notification(rows, res)
             log.info("Оценено %s: важность %s — %s", ids, res["importance"], res["summary"])
-            await self.sync_rows(ids, only={"importance", "reason", "summary", "lesson", "draft", "eval"})
+            await self.sync_rows(ids, only={"importance", "reason", "summary", "lesson", "draft", "eval",
+                                            "meeting", "meeting_options", "meeting_analysis"})
+
+    async def analyze_meeting(self, chat_key: str, rows: list[dict], meeting: dict) -> dict:
+        """Сверка с календарём + второй вызов Sonnet. Ошибка не мешает оценке: статус «неясно»."""
+        try:
+            async with self.claude_sem:
+                a = await mtg.analyze(rows, meeting)
+            log.info("Встреча %s: %s, вариантов %d", chat_key, a["status"], len(a["options"]))
+            return a
+        except Exception as e:
+            log.error("Анализ встречи не удался для %s: %s", chat_key, e)
+            return mtg.failed(e)
 
     def add_notification(self, rows: list[dict], res: dict) -> None:
         imp = res["importance"]

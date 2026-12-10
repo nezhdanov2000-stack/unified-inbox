@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config
+from .ics import to_meeting
 
 log = logging.getLogger(__name__)
 
@@ -26,25 +27,35 @@ RESULT_SCHEMA = {
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
         "summary": {"type": "string"},
         "reason": {"type": "string"},
-        "lesson_request": {
-            "anyOf": [
-                {"type": "null"},
-                {
-                    "type": "object",
-                    "properties": {
-                        "student": {"type": ["string", "null"]},
-                        "datetime": {"type": ["string", "null"]},
-                        "note": {"type": ["string", "null"]},
+        "meeting": {
+            "type": "object",
+            "properties": {
+                "detected": {"type": "boolean"},
+                "kind": {"type": "string", "enum": ["lesson", "interview", "personal", "other"]},
+                "proposed": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "date": {"type": "string"},
+                            "start": {"type": ["string", "null"]},
+                            "end": {"type": ["string", "null"]},
+                        },
+                        "required": ["date", "start", "end"],
                     },
-                    "required": ["student", "datetime", "note"],
                 },
-            ]
+                "duration_min": {"type": ["integer", "null"]},
+                "tz_hint": {"type": ["string", "null"]},
+                "quote": {"type": "string"},
+                "student": {"type": ["string", "null"]},
+            },
+            "required": ["detected", "kind", "proposed", "duration_min", "tz_hint", "quote", "student"],
         },
         "draft": {"type": ["string", "null"]},
         "topic": {"type": "string"},
         "category": {"type": "string", "enum": ["учёба", "работа", "ученики", "личное", "прочее"]},
     },
-    "required": ["importance", "summary", "reason", "lesson_request", "draft", "topic", "category"],
+    "required": ["importance", "summary", "reason", "meeting", "draft", "topic", "category"],
 }
 
 SYSTEM_PROMPT = """Ты сортируешь личные входящие сообщения и письма Глеба (он репетитор/преподаватель, ведёт учеников).
@@ -64,7 +75,15 @@ SYSTEM_PROMPT = """Ты сортируешь личные входящие со�
 - importance: целое 1–5.
 - summary: 1 короткое предложение по-русски, что хотят (включая суть фото/голосового/видео).
 - reason: почему такая важность, коротко.
-- lesson_request: если человек просит/переносит/отменяет занятие — объект {student: имя ученика или null, datetime: дата и время в формате "YYYY-MM-DD HH:MM" (или "YYYY-MM-DD" если время не названо; относительные даты пересчитай от текущего времени), note: что именно (новое/перенос/отмена и детали)}; иначе null.
+- meeting: предложение встретиться или созвониться (занятие, перенос занятия на другое время, собеседование, личная встреча, звонок), в том числе вопрос «когда тебе удобно?». Объект:
+  detected — true, если такое предложение есть; иначе false, а остальные поля пустые (kind "other", proposed [], null, quote "");
+  kind — lesson (занятие с учеником), interview (собеседование), personal (личная встреча), other;
+  proposed — предложенные даты и время как в сообщении (в поясе собеседника, не переводи): [{date: "YYYY-MM-DD", start: "HH:MM" или null, end: "HH:MM" или null}]. «На следующей неделе вечером» — перечисли дни этой недели с start "18:00". Относительные даты («завтра», «в пятницу») считай ОТ ВРЕМЕНИ СООБЩЕНИЯ, а не от текущего времени;
+  duration_min — длительность в минутах, если названа или очевидна (занятие обычно 60), иначе null;
+  tz_hint — пояс, если он назван или явно следует из текста («по МСК» → "Europe/Moscow"), иначе null;
+  quote — дословная короткая цитата с предложением;
+  student — имя ученика, если это занятие, иначе null.
+  Простая отмена занятия без нового времени — detected false.
 - topic: тема в 4–6 словах для строки списка, по-русски, без имени отправителя (например «перенос занятия на пятницу», «счёт за интернет до 15-го»).
 - category: одно из
   «учёба» — собственная учёба Глеба: университет, преподаватели, научный руководитель, курсы, статьи и конференции;
@@ -133,11 +152,11 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
     if context:
         lines.append("\nПредыдущая переписка (для контекста, уже не новое):")
         lines += context
-    lines.append("\nНовые сообщения для оценки:")
+    lines.append("\nНовые сообщения для оценки (в скобках дата и время отправки, пояс сервера):")
     content: list[dict] = []
     images = 0
     for i, m in enumerate(messages, 1):
-        t = datetime.fromtimestamp(m["ts"]).strftime("%H:%M")
+        t = datetime.fromtimestamp(m["ts"]).astimezone().strftime("%Y-%m-%d %H:%M %a")
         parts = []
         if m.get("text"):
             body = m["text"]
@@ -153,6 +172,9 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
             parts.append(m["media_text"])
         elif m.get("media_text"):
             parts.append(m["media_text"])
+        inv = (json.loads(m.get("meta") or "{}") or {}).get("invite")
+        if inv:
+            parts.append(f"[приглашение в календарь: «{inv.get('summary')}», {inv.get('start')} – {inv.get('end')}]")
         lines.append(f"#{i} [{t}] " + (" ".join(parts) or "(пусто)"))
         # картинки
         paths = []
@@ -168,6 +190,43 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
                 images += 1
     content.insert(0, {"type": "text", "text": "\n".join(lines)})
     return content
+
+
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HM = re.compile(r"^\d{1,2}:\d{2}$")
+MEETING_KINDS = ("lesson", "interview", "personal", "other")
+
+
+def normalize_meeting(m) -> dict | None:
+    """Поле meeting из ответа модели -> чистый dict или None, если встречи нет."""
+    if not isinstance(m, dict) or not m.get("detected"):
+        return None
+    proposed = []
+    for p in m.get("proposed") or []:
+        if not isinstance(p, dict) or not _DATE.match(str(p.get("date") or "")):
+            continue
+        st, en = p.get("start"), p.get("end")
+        proposed.append({"date": p["date"], "start": st if st and _HM.match(str(st)) else None,
+                         "end": en if en and _HM.match(str(en)) else None})
+    dur = m.get("duration_min")
+    return {
+        "detected": True,
+        "kind": m.get("kind") if m.get("kind") in MEETING_KINDS else "other",
+        "proposed": proposed[:14],
+        "duration_min": int(dur) if isinstance(dur, (int, float)) and 10 <= dur <= 600 else None,
+        "tz_hint": str(m["tz_hint"])[:40] if m.get("tz_hint") else None,
+        "quote": str(m.get("quote") or "")[:300],
+        "student": str(m["student"])[:80] if m.get("student") else None,
+    }
+
+
+def lesson_from_meeting(m: dict | None) -> dict | None:
+    """Колонка «просьба о занятии»: из meeting, если это занятие."""
+    if not m or m.get("kind") != "lesson":
+        return None
+    p = (m.get("proposed") or [{}])[0]
+    when = " ".join(x for x in (p.get("date"), p.get("start")) if x) or None
+    return {"student": m.get("student"), "datetime": when, "note": m.get("quote") or None}
 
 
 def _parse(obj_or_text) -> dict:
@@ -186,20 +245,21 @@ def _parse(obj_or_text) -> dict:
         raise EvalError("нет поля importance")
     if not 1 <= imp <= 5:
         raise EvalError(f"importance вне 1–5: {imp}")
-    lr = data.get("lesson_request")
+    meeting = normalize_meeting(data.get("meeting"))
     return {
         "importance": imp,
         "summary": str(data.get("summary") or "")[:500],
         "reason": str(data.get("reason") or "")[:500],
-        "lesson": lr if isinstance(lr, dict) else None,
+        "meeting": meeting,
+        "lesson": lesson_from_meeting(meeting),
         "draft": (str(data["draft"])[:2000] if data.get("draft") else None),
         "topic": str(data.get("topic") or "")[:80] or None,
         "category": data.get("category") if data.get("category") in CATEGORIES else "прочее",
     }
 
 
-async def evaluate(sender: str, messages: list[dict], context: list[str]) -> dict:
-    content = build_content(sender, messages, context)
+async def run_claude(system_prompt: str, schema: dict, content: list[dict]) -> dict | str:
+    """Один вызов `claude -p` без инструментов. Возвращает structured_output (или текст результата)."""
     payload = json.dumps({"type": "user", "message": {"role": "user", "content": content}},
                          ensure_ascii=False) + "\n"
     CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
@@ -210,8 +270,8 @@ async def evaluate(sender: str, messages: list[dict], context: list[str]) -> dic
         "--output-format", "stream-json", "--verbose",
         "--tools", "",
         "--no-session-persistence",
-        "--system-prompt", SYSTEM_PROMPT,
-        "--json-schema", json.dumps(RESULT_SCHEMA),
+        "--system-prompt", system_prompt,
+        "--json-schema", json.dumps(schema),
     ]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -240,4 +300,17 @@ async def evaluate(sender: str, messages: list[dict], context: list[str]) -> dic
         raise EvalError(f"claude завершился без результата (код {proc.returncode}): {err.decode(errors='replace')[-300:]}")
     if result.get("is_error"):
         raise EvalError(f"claude: {str(result.get('result'))[:300]}")
-    return _parse(result.get("structured_output") or result.get("result"))
+    return result.get("structured_output") or result.get("result")
+
+
+async def evaluate(sender: str, messages: list[dict], context: list[str]) -> dict:
+    res = _parse(await run_claude(SYSTEM_PROMPT, RESULT_SCHEMA, build_content(sender, messages, context)))
+    # приглашение в письме (.ics) разобрано кодом — оно точнее модели
+    for m in reversed(messages):
+        inv = (json.loads(m.get("meta") or "{}") or {}).get("invite")
+        if inv:
+            mt = to_meeting(inv)
+            res["meeting"] = mt if mt["detected"] else None
+            res["lesson"] = lesson_from_meeting(res["meeting"])
+            break
+    return res
