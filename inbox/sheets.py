@@ -57,6 +57,36 @@ INBOX_FIELDS = {
 
 TEXT_LIMIT = 500  # "text (short)"; the full text is in the local DB
 
+# Russian words Gleb may still type in the "Outbox" sheet -> the English values the code expects.
+# Also used by migrate_english for the one-time migration.
+OUTBOX_STATUS = {"подтверждено": "confirmed", "подтвердить": "confirmed", "подтверждаю": "confirmed",
+                 "ждёт подтверждения": "awaiting confirmation",
+                 "выполняется": "running", "выполнено": "done", "ошибка": "error", "отправляется": "sending",
+                 "ожидает": "waiting"}
+OUTBOX_CMD = {"ответ": "reply", "ответить": "reply", "в корзину": "trash", "корзина": "trash", "удалить": "trash",
+              "прочитано": "read", "прочитать": "read", "прочитал": "read", "переместить": "move",
+              "в папку": "move", "в архив": "archive", "архив": "archive", "архивировать": "archive"}
+
+
+def _word(v: str) -> str:
+    return " ".join((v or "").replace("ё", "е").replace("Ё", "Е").split()).lower()
+
+
+_STATUS_N = {_word(k): v for k, v in OUTBOX_STATUS.items()}
+_CMD_N = {_word(k): v for k, v in OUTBOX_CMD.items()}
+
+
+def outbox_status(v: str) -> str:
+    """English status of an "Outbox" row: "Подтверждено" -> "confirmed", "Confirmed" -> "confirmed"."""
+    w = _word(v)
+    return _STATUS_N.get(w, w)
+
+
+def outbox_command(v: str) -> str:
+    """English command of an "Outbox" row: "в корзину" -> "trash", "Trash" -> "trash"."""
+    w = _word(v)
+    return _CMD_N.get(w, w)
+
 
 def _col_letter(n: int) -> str:
     s = ""
@@ -186,15 +216,26 @@ class Sheets:
 
     # ---------- "Outbox" ----------
     def outbox_rows(self) -> list[tuple[int, dict]]:
-        """(row number, {header: value}) for all rows of the "Outbox" sheet."""
+        """(row number, {header: value}) for all rows of the "Outbox" sheet.
+
+        "command" and "status" come back normalized to the English values (outbox_command,
+        outbox_status), so Russian words typed in the sheet work too.
+        """
         with self._lock:
             values = self.ws(OUTBOX).get_all_values()
         if not values:
             return []
         hdr = values[0]
         self._headers[OUTBOX] = hdr
-        return [(i, dict(zip(hdr, r + [""] * (len(hdr) - len(r)))))
-                for i, r in enumerate(values[1:], start=2)]
+        out = []
+        for i, r in enumerate(values[1:], start=2):
+            d = dict(zip(hdr, r + [""] * (len(hdr) - len(r))))
+            if "command" in d:
+                d["command"] = outbox_command(d["command"])
+            if "status" in d:
+                d["status"] = outbox_status(d["status"])
+            out.append((i, d))
+        return out
 
     def update_outbox(self, row: int, values: dict, expect_id: str | None = None) -> bool:
         """Writes columns of an "Outbox" row. If expect_id is set and the row moved, finds it by id."""

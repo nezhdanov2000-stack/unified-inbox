@@ -19,7 +19,7 @@ import sys
 import gspread
 
 from . import db
-from .sheets import Sheets, _col_letter, with_retry
+from .sheets import OUTBOX_CMD, OUTBOX_STATUS, Sheets, _col_letter, with_retry
 
 log = logging.getLogger("migrate")
 
@@ -31,12 +31,6 @@ CATEGORY = {"учёба": "study", "работа": "work", "ученики": "st
 ROLE = {"ученик": "student", "родитель": "parent", "другое": "other"}
 MEETING = {"свободно": "free", "конфликт": "conflict", "неясно": "unclear", "нет": "none"}
 TZ_CONF = {"высокая": "high", "средняя": "medium", "низкая": "low"}
-OUTBOX_STATUS = {"подтверждено": "confirmed", "ждёт подтверждения": "awaiting confirmation",
-                 "выполняется": "running", "выполнено": "done", "ошибка": "error", "отправляется": "sending",
-                 "ожидает": "waiting"}
-OUTBOX_CMD = {"ответ": "reply", "ответить": "reply", "в корзину": "trash", "корзина": "trash", "удалить": "trash",
-              "прочитано": "read", "прочитать": "read", "прочитал": "read", "переместить": "move",
-              "в папку": "move", "в архив": "archive", "архив": "archive", "архивировать": "archive"}
 
 SHEETS = {"Входящие": "Inbox", "Исходящие": "Outbox", "Обмен": "Exchange", "Контакты": "Contacts"}
 HEADERS = {

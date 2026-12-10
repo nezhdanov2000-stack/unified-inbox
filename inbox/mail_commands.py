@@ -1,7 +1,8 @@
 """Mail commands from the "Outbox" sheet (runs in the mail collector, inbox-mail).
 
 Commands: "trash", "read", "move" (folder in the "text" column), "archive".
-Only rows with status "confirmed" are taken. The "chat" column holds:
+Only rows with status "confirmed" are taken. Russian words in "command"/"status" are mapped
+to these by sheets.outbox_rows. A confirmed row with an unknown command gets "error". The "chat" column holds:
 - an "Inbox" row id (gmail-main:1:6412): one email, done right away;
 - a Message-ID (<...@...>): one email in the mailbox INBOX, done right away;
 - an IMAP search (FROM duolingo.com BEFORE 01-Jan-2026): mailbox in the "source" column
@@ -32,6 +33,8 @@ COMMANDS = {
     "move": A.MOVE_CMD,
     "archive": A.ARCHIVE_CMD,
 }
+REPLY_CMDS = {"", "reply"}  # same as bot_replies.SHEET_REPLY_CMDS
+KNOWN = ["trash", "delete", "read", "move", "archive", "reply"]
 VERB = {A.TRASH_CMD: "trash", A.READ_CMD: "read", A.MOVE_CMD: "move", A.ARCHIVE_CMD: "archive"}
 # status of the "Inbox" row after the action (closes it in the panel)
 ROW_STATUS = {A.TRASH_CMD: "trashed", A.READ_CMD: "seen", A.MOVE_CMD: "seen", A.ARCHIVE_CMD: "seen"}
@@ -119,12 +122,24 @@ class Commands:
         for rownum, r in rows:
             if (r.get("status") or "").strip().lower() != CONFIRMED:
                 continue
-            if (r.get("command") or "").strip().lower() not in COMMANDS:
-                continue  # replies are handled by the bot, "unsubscribe" separately
+            cmd = (r.get("command") or "").strip().lower()
+            if cmd in REPLY_CMDS:
+                continue  # replies are handled by the bot (bot_replies.py)
+            if cmd not in COMMANDS:
+                await self.unknown(sh, rownum, r, cmd)
+                continue
             try:
                 await self.row(sh, rownum, r)
             except Exception as e:
                 log.error("\"Outbox\", row %d: %s: %s", rownum, type(e).__name__, e)
+
+    async def unknown(self, sh, rownum: int, r: dict, cmd: str) -> None:
+        """A confirmed row with a command nobody runs: say so in "result" instead of skipping it silently."""
+        sid = (r.get("id") or "").strip()
+        msg = (f"unknown command \"{cmd}\"; use one of: " + ", ".join(KNOWN)
+               + " (Russian works too: \"в корзину\", \"прочитать\", \"в архив\", \"переместить\", \"ответ\")")
+        log.warning("\"Outbox\", row %d: %s", rownum, msg)
+        await asyncio.to_thread(with_retry, sh.update_outbox, rownum, {"status": ERROR, "result": msg}, sid or None)
 
     async def write(self, sh, rownum: int, sid: str, status: str, result: str) -> None:
         await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
