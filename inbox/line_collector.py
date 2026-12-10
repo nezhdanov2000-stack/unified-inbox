@@ -17,9 +17,13 @@ debounce → claude -p → уведомление.
 Если LINE показывает экран входа (разлогинил), служба останавливается, шлёт
 сообщение в бот и выходит с кодом 2 (systemd не перезапускает).
 
+Chrome работает отдельно (служба inbox-line-chrome, режим --chrome): LINE для Chrome
+теряет вход при закрытии браузера, поэтому браузер живёт постоянно, а сборщик только
+подключается к нему по CDP (127.0.0.1:LINE_CDP_PORT) и может перезапускаться.
+
 Режимы:
-  --setup   обычный Chrome с профилем secrets/line-profile: поставить расширение
-            LINE из Chrome Web Store и войти по QR. Без Playwright и автоматизации.
+  --chrome  для службы inbox-line-chrome: обычный Chrome с профилем secrets/line-profile.
+  --setup   открыть это окно (запустить службу): поставить расширение и войти по QR.
   --probe   открыть страницу расширения и показать, что видно сборщику
             (структуру и количество; имена и тексты обрезаны). Для сверки селекторов.
   (без ключей) служба inbox-line.
@@ -33,6 +37,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 from datetime import datetime
@@ -45,21 +50,12 @@ log = logging.getLogger("line")
 
 SOURCE = "line"
 STORE_URL = f"https://chromewebstore.google.com/detail/line/{config.LINE_EXTENSION_ID}"
-LOGIN_CONFIRM_SECONDS = 30      # экран входа должен продержаться, прежде чем считать, что разлогинило
+# экран входа должен продержаться столько, чтобы не принять за выход перезагрузку страницы
+LOGIN_CONFIRM_SECONDS = 60
 NO_LIST_LIMIT = 5 * 60          # ни списка, ни экрана входа столько времени — тоже стоп
 CHAT_LOG_DAYS = 30
 
-# Chrome-флаги Playwright, которые убираем: расширения должны работать, обновляться,
-# а браузер не должен выдавать автоматизацию. Хранилище паролей задаём сами (как в --setup).
-IGNORE_DEFAULT_ARGS = [
-    "--disable-extensions",
-    "--disable-component-extensions-with-background-pages",
-    "--enable-automation",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-sync",
-    "--password-store=basic",
-]
+CHATS_ROUTE = os.getenv("LINE_CHATS_ROUTE", "").strip() or "#/chats"
 # basic: ключ шифрования cookie не в связке ключей GNOME. Связка после перезагрузки
 # может быть заперта, и служба тогда не смогла бы прочитать сессию.
 CHROME_ARGS = ["--password-store=basic", "--no-first-run", "--no-default-browser-check"]
@@ -192,42 +188,118 @@ def extension_installed() -> bool:
 
 # ---------------------------------------------------------------- setup
 def setup() -> int:
-    chrome = chrome_bin()
-    if not chrome:
+    """Открыть окно Chrome с LINE (служба inbox-line-chrome) для установки расширения и входа."""
+    if not chrome_bin():
         print("Google Chrome не установлен. См. README, раздел LINE.")
         return 2
-    if profile_in_use():
-        print("Профиль занят (работает служба?). Сначала: systemctl --user stop inbox-line")
-        return 3
-    config.LINE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(config.LINE_PROFILE_DIR, 0o700)
-    url = f"chrome-extension://{config.LINE_EXTENSION_ID}/{config.LINE_PAGE}" if extension_installed() else STORE_URL
-    print("Открываю Chrome. Поставьте расширение LINE («Установить»), откройте его (значок пазла → LINE),\n"
-          "войдите по QR-коду с iPhone и подтвердите на телефоне. Потом просто закройте окно Chrome.")
-    subprocess.run([chrome, f"--user-data-dir={config.LINE_PROFILE_DIR}", *CHROME_ARGS, "--new-window", url])
+    r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "inbox-line-chrome"])
+    if r.returncode != 0:
+        subprocess.run(["systemctl", "--user", "start", "inbox-line-chrome"], check=False)
     if extension_installed():
-        print("Расширение LINE в профиле есть. Проверить: python -m inbox.line_collector --probe\n"
-              "Запустить службу: systemctl --user start inbox-line")
-        return 0
-    print(f"Расширение {config.LINE_EXTENSION_ID} в профиле не найдено.")
-    for ext_id, name in installed_extensions():
-        print(f"  установлено: {ext_id}  {name}")
-    print("Если LINE стоит под другим ID — впишите его в .env: LINE_EXTENSION_ID=...")
-    return 1
+        print("Окно Chrome с LINE открыто (служба inbox-line-chrome).\n"
+              "Если там экран входа — отсканируйте QR с iPhone. Окно не закрывайте: "
+              "закрытие Chrome = выход из LINE.\n"
+              "Потом: systemctl --user start inbox-line")
+    else:
+        print("Окно Chrome открыто на странице LINE в Chrome Web Store: «Установить», затем откройте "
+              "расширение (значок пазла → LINE) и войдите по QR. Окно не закрывайте.")
+        ids = installed_extensions()
+        if ids:
+            print("Уже установлены:", ", ".join(f"{i} {n}" for i, n in ids))
+    return 0
 
 
 # ---------------------------------------------------------------- браузер
-async def open_page(pw):
-    ctx = await pw.chromium.launch_persistent_context(
-        str(config.LINE_PROFILE_DIR), channel="chrome", headless=False,
-        ignore_default_args=IGNORE_DEFAULT_ARGS, args=CHROME_ARGS,
-        no_viewport=True,  # окно обычного размера, как у человека
-    )
-    url = f"chrome-extension://{config.LINE_EXTENSION_ID}/{config.LINE_PAGE}"
-    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-    # остальные вкладки восстановленной сессии не трогаем, только используем первую
-    await page.goto(url, wait_until="domcontentloaded")
-    return ctx, page
+def chrome_command(url: str) -> list[str]:
+    return [chrome_bin(), f"--user-data-dir={config.LINE_PROFILE_DIR}", *CHROME_ARGS,
+            f"--remote-debugging-port={config.LINE_CDP_PORT}", "--remote-debugging-address=127.0.0.1",
+            "--new-window", url]
+
+
+def run_chrome() -> int:
+    """Режим --chrome (служба inbox-line-chrome): обычный Chrome с профилем LINE, работает постоянно.
+
+    LINE для Chrome теряет вход при закрытии браузера, поэтому Chrome живёт отдельно
+    от сборщика: сборщик можно перезапускать, сессия LINE остаётся.
+    """
+    if not chrome_bin():
+        print("Google Chrome не установлен")
+        return 2
+    if profile_in_use():
+        print("Профиль LINE уже открыт другим Chrome")
+        return 2
+    config.LINE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(config.LINE_PROFILE_DIR, 0o700)
+    url = f"chrome-extension://{config.LINE_EXTENSION_ID}/{config.LINE_PAGE}" if extension_installed() else STORE_URL
+    cmd = chrome_command(url)
+    os.execv(cmd[0], cmd)  # Chrome становится главным процессом службы
+
+
+class Browser:
+    """Подключение Playwright по CDP к Chrome из inbox-line-chrome (127.0.0.1:LINE_CDP_PORT).
+
+    Почему не launch_persistent_context(channel="chrome"): Chrome, запущенный Playwright,
+    помечен navigator.webdriver = true, и LINE в нём не входил. А главное, вход LINE
+    живёт только пока открыт Chrome, поэтому сборщик Chrome не запускает и не закрывает.
+    """
+
+    def __init__(self):
+        self.browser = None
+        self.page = None
+
+    async def connect(self, pw, wait: float = 60):
+        url = f"chrome-extension://{config.LINE_EXTENSION_ID}/{config.LINE_PAGE}"
+        loop = asyncio.get_running_loop()
+        end, last = loop.time() + wait, None
+        while True:
+            try:
+                self.browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{config.LINE_CDP_PORT}")
+                break
+            except Exception as e:
+                last = e
+                if loop.time() > end:
+                    raise RuntimeError("Chrome с LINE не запущен (systemctl --user start inbox-line-chrome)") from last
+                await asyncio.sleep(2)
+        ctx = self.browser.contexts[0]
+        self.page = next((p for p in ctx.pages if p.url.startswith(url)), None)
+        if self.page is None:
+            # вкладки LINE нет — открыть (это та же сессия Chrome, вход не теряется)
+            self.page = await ctx.new_page()
+            await self.page.goto(url, wait_until="domcontentloaded")
+        return self.page
+
+    async def close(self):
+        try:
+            if self.browser:
+                await self.browser.close()  # для CDP только отключается, Chrome продолжает работать
+        except Exception:
+            pass
+
+
+async def wait_logged_in(page, timeout: float) -> str:
+    """Ждёт, пока LINE войдёт сам (экран входа сменится приложением). -> 'ok' / 'login' / 'nolist'."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    state = "nolist"
+    while loop.time() < end:
+        try:
+            snap = await page.evaluate(EXTRACT_JS, SELECTORS)
+            route = page.url.partition("#")[2]
+            if snap["login"]:
+                state = "login"
+            elif route not in ("", "/") or snap["list"] or snap["items"]:
+                return "ok"
+        except Exception:
+            pass
+        await asyncio.sleep(2)
+    return state
+
+
+async def show_chat_list(page) -> None:
+    """Переключить вкладку приложения на список чатов (как нажать «Чаты»). Ни один чат не открывается."""
+    if page.url.partition("#")[2] != CHATS_ROUTE.lstrip("#"):
+        await page.evaluate("r => { location.hash = r }", CHATS_ROUTE)
+        await page.wait_for_timeout(3000)
 
 
 async def probe() -> int:
@@ -235,12 +307,23 @@ async def probe() -> int:
     if not chrome_bin():
         print("Google Chrome не установлен. См. README, раздел LINE.")
         return 2
-    if profile_in_use():
-        print("Профиль занят (работает служба?). Сначала: systemctl --user stop inbox-line")
-        return 3
     async with async_playwright() as pw:
-        ctx, page = await open_page(pw)
-        await page.wait_for_timeout(12000)
+        br = Browser()
+        try:
+            page = await br.connect(pw, wait=10)
+        except RuntimeError as e:
+            print(e)
+            return 2
+        state = await wait_logged_in(page, 10)
+        print(f"Вход: {state}, маршрут: {page.url.partition('#')[2] or '—'}")
+        nav = await page.evaluate(r"""() => [...document.querySelectorAll('[class*="gnb"] a, [class*="gnb"] button')]
+            .map(e => [String(e.className).split(/\s+/)[0], e.getAttribute('href'), e.getAttribute('aria-label') || e.getAttribute('title')])""")
+        print("Навигация:", nav)
+        if state == "ok":
+            await show_chat_list(page)
+            await page.wait_for_timeout(4000)
+        elif state == "login":
+            print("LINE не вошёл: отсканируйте QR в окне Chrome (служба inbox-line-chrome).")
         snap = await page.evaluate(EXTRACT_JS, SELECTORS)
         classes = await page.evaluate(r"""() => {
             const c = new Map();
@@ -261,7 +344,7 @@ async def probe() -> int:
         print("Классы на странице (для настройки LINE_SEL_*):")
         for k, n in classes:
             print(f"  {n:4d}  {k}")
-        await ctx.close()
+        await br.close()
     return 0
 
 
@@ -296,6 +379,9 @@ class LineCollector:
             except Exception as e:
                 log.warning("Страница не читается: %s", str(e)[:200])
                 return
+            if not snap["items"] and not snap["login"] and page.url.partition("#")[2] not in ("", "/"):
+                await show_chat_list(page)  # открыта другая вкладка приложения (не чат)
+                snap = await page.evaluate(EXTRACT_JS, SELECTORS)
             await self.check_state(snap)
             if self.done.is_set() or not snap["items"]:
                 return
@@ -385,17 +471,29 @@ class LineCollector:
             await alert("⚠️ LINE: сборщик не запущен — нет расширения в профиле. "
                         "Нужно: python -m inbox.line_collector --setup")
             return 2
-        if profile_in_use():
-            log.error("Профиль Chrome занят (открыт --setup или другой экземпляр)")
-            return 2
         self.conn.execute("DELETE FROM chat_log WHERE chat_key LIKE 'line:%' AND ts < ?",
                           (db.now() - CHAT_LOG_DAYS * 86400,))
         await self.pipe._sheets()
         async with async_playwright() as pw:
-            ctx, page = await open_page(pw)
-            log.info("Chrome открыт: %s", page.url)
-            ctx.on("close", lambda *_: self.stop("closed", "окно Chrome с LINE закрыто"))
-            page.on("close", lambda *_: self.stop("closed", "вкладка LINE закрыта"))
+            br = Browser()
+            try:
+                page = await br.connect(pw)
+            except RuntimeError as e:
+                self.stop("no_chrome", str(e))
+                await self.report(*self.stop_reason)
+                return 2
+            log.info("Подключился к Chrome с LINE")
+            br.browser.on("disconnected", lambda *_: self.stop(
+                "chrome_gone", "Chrome с LINE закрылся или упал — вход LINE потерян"))
+            page.on("close", lambda *_: self.stop("closed", "вкладку LINE закрыли"))
+            state = await wait_logged_in(page, 60)
+            if state != "ok":
+                self.stop("logout" if state == "login" else "no_list",
+                          "LINE разлогинил: в расширении экран входа" if state == "login"
+                          else "приложение LINE не загрузилось")
+            else:
+                log.info("LINE вошёл сам, переключаю на список чатов")
+                await show_chat_list(page)
 
             pending = asyncio.Event()
             await page.expose_function("__inboxChanged", lambda: pending.set())
@@ -415,7 +513,6 @@ class LineCollector:
                     pending.clear()
                     await self.scan(page)
 
-            await page.wait_for_timeout(5000)
             obs = asyncio.create_task(observe())
             log.info("Сборщик LINE запущен, личные чаты + группы: %s", ", ".join(config.LINE_GROUPS) or "нет")
             await self.done.wait()
@@ -424,19 +521,16 @@ class LineCollector:
             reason, text = self.stop_reason or ("shutdown", "")
             if reason != "shutdown":
                 await self.report(reason, text)
-            try:
-                await ctx.close()
-            except Exception:
-                pass
+            await br.close()
         return {"shutdown": 0, "closed": 1}.get(reason, 2)
 
     async def report(self, reason: str, text: str) -> None:
         log.error("LINE: %s", text)
         lines = [f"⚠️ LINE: {text}", "", "Сборщик inbox-line остановлен и сам не перезапустится."]
-        if reason == "logout":
-            lines += ["Войти заново: systemctl --user stop inbox-line; "
-                      "python -m inbox.line_collector --setup (войти по QR, закрыть окно); "
-                      "systemctl --user start inbox-line"]
+        if reason in ("logout", "chrome_gone", "no_chrome"):
+            lines += ["Войти заново: .venv/bin/python -m inbox.line_collector --setup "
+                      "(откроет окно Chrome с LINE), отсканировать QR с iPhone, окно НЕ закрывать; "
+                      "затем systemctl --user start inbox-line"]
         elif reason == "no_list":
             lines += ["Проверьте окно Chrome. Сверить разметку: python -m inbox.line_collector --probe"]
         else:
@@ -449,12 +543,15 @@ class LineCollector:
 def main():
     ap = argparse.ArgumentParser(description="Сборщик LINE (только список чатов, только чтение)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--setup", action="store_true", help="поставить расширение и войти (обычный Chrome)")
+    g.add_argument("--setup", action="store_true", help="открыть окно Chrome с LINE: установить расширение, войти")
+    g.add_argument("--chrome", action="store_true", help="для службы inbox-line-chrome: запустить Chrome с LINE")
     g.add_argument("--probe", action="store_true", help="показать, что видно на странице расширения")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     if args.setup:
         sys.exit(setup())
+    if args.chrome:
+        sys.exit(run_chrome())
     if args.probe:
         sys.exit(asyncio.run(probe()))
     loop = asyncio.new_event_loop()

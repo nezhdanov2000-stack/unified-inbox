@@ -1,9 +1,11 @@
 [Unit]
 Description=Unified inbox: LINE collector (Chrome extension, chat list only, read-only)
 # нужен рабочий стол: Chrome с видимым окном (DISPLAY/XAUTHORITY из сессии GNOME)
-After=graphical-session.target network-online.target
+# Chrome с LINE — отдельная служба; сборщик только подключается к нему по CDP
+After=graphical-session.target network-online.target inbox-line-chrome.service
+Wants=inbox-line-chrome.service
 PartOf=graphical-session.target
-# закрыли окно или упал Chrome (код 1) — перезапуск, но не больше 3 раз за час
+# закрыли вкладку LINE (код 1) — перезапуск, но не больше 3 раз за час
 StartLimitIntervalSec=3600
 StartLimitBurst=3
 
@@ -14,7 +16,7 @@ ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.line_collector
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=60
-# код 2: LINE разлогинил, нет расширения или не виден список — уведомление ушло в бот
+# код 2: LINE разлогинил, Chrome закрылся, нет расширения или не виден список — уведомление ушло в бот
 RestartPreventExitStatus=2
 TimeoutStopSec=30
 

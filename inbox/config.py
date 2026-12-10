@@ -68,6 +68,7 @@ LINE_EXTENSION_ID = _get("LINE_EXTENSION_ID", "ophjlpahpchlmihnnnihgmmeilfjmjjc"
 LINE_PAGE = _get("LINE_PAGE", "index.html")
 # группы, которые читать (по названию, через запятую); остальные группы игнорируются
 LINE_GROUPS = [x.strip() for x in (_get("LINE_GROUPS", "") or "").split(",") if x.strip()]
+LINE_CDP_PORT = int(_get("LINE_CDP_PORT", "9333"))  # DevTools Chrome с LINE, только 127.0.0.1
 LINE_SCAN_SECONDS = int(_get("LINE_SCAN_SECONDS", "60"))  # страховочный опрос помимо MutationObserver
 
 # Медиа

@@ -1,0 +1,19 @@
+[Unit]
+Description=Unified inbox: Google Chrome with the LINE extension (keeps the LINE login alive)
+# LINE для Chrome теряет вход при закрытии браузера, поэтому Chrome живёт отдельно
+# от сборщика: перезапуск inbox-line не трогает вход. Окно видно на рабочем столе.
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/unified-inbox
+ExecStart=%h/unified-inbox/.venv/bin/python -m inbox.line_collector --chrome
+# сам не перезапускается: новый Chrome = снова вход по QR; сборщик пришлёт уведомление
+Restart=no
+# SIGTERM главному процессу: Chrome закрывается штатно
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=graphical-session.target
