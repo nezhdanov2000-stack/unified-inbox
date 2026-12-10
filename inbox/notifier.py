@@ -5,8 +5,11 @@
 - Важность 1–2: только в дневной сводке в DIGEST_TIME.
 - «Прочитал» ставит статус «увидено» в БД и в листе «Входящие».
 - Если Глеб уже ответил (статус «отвечено»), повторы прекращаются, кнопка меняется на «✓ Отвечено».
+- «✍️ Ответить» (Telegram и почта): текст или черновик → предпросмотр → «Отправить».
+  Плюс строки листа «Исходящие» со статусом «подтверждено». См. bot_replies.py.
 
-Бот отвечает только владельцу (OWNER_CHAT_ID). Никаких сообщений третьим лицам он не шлёт.
+Бот отвечает только владельцу (OWNER_CHAT_ID). Сам бот третьим лицам ничего не шлёт:
+подтверждённые ответы отправляют сборщики (очередь outbox).
 Запуск: .venv/bin/python -m inbox.notifier
 """
 import asyncio
@@ -18,7 +21,8 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from . import config, db
+from . import config, db, outbox
+from .bot_replies import Replies
 from .sheets import Sheets, with_retry
 
 log = logging.getLogger("notifier")
@@ -28,6 +32,8 @@ MAX_LEN = 4000
 
 
 class Bot:
+    MAX_LEN = MAX_LEN
+
     def __init__(self):
         if not config.BOT_TOKEN:
             log.error("BOT_TOKEN не задан в .env")
@@ -40,6 +46,16 @@ class Bot:
         self.sheets: Sheets | None = None
         self.offset = int(db.kv_get(self.conn, "bot_offset", 0))
         self._warned_no_owner = False
+        self.replies = Replies(self)
+
+    async def ensure_sheets(self) -> bool:
+        if self.sheets is None:
+            try:
+                self.sheets = await asyncio.to_thread(Sheets)
+            except Exception as e:
+                log.error("Google Таблица недоступна: %s", e)
+                return False
+        return True
 
     # ---------- Bot API ----------
     async def call(self, method: str, **params):
@@ -59,10 +75,21 @@ class Bot:
     def owner(self) -> int:
         return config.OWNER_CHAT_ID or int(db.kv_get(self.conn, "tg_owner_id", 0) or 0)
 
-    async def send(self, text: str, notif_id: int | None) -> int:
+    def notif_markup(self, notif_id: int, acked: bool = False) -> dict:
+        first = ({"text": "✓ Прочитано", "callback_data": "noop"} if acked
+                 else {"text": "✅ Прочитал", "callback_data": f"ack:{notif_id}"})
+        rows = [[first]]
+        rb = self.replies.reply_button(notif_id)
+        if rb:
+            rows.append([rb])
+        return {"inline_keyboard": rows}
+
+    async def send(self, text: str, notif_id: int | None, markup: dict | None = None) -> int:
         params = {"chat_id": self.owner, "text": text[:MAX_LEN], "disable_web_page_preview": True}
-        if notif_id is not None:
-            params["reply_markup"] = {"inline_keyboard": [[{"text": "✅ Прочитал", "callback_data": f"ack:{notif_id}"}]]}
+        if markup is not None:
+            params["reply_markup"] = markup
+        elif notif_id is not None:
+            params["reply_markup"] = self.notif_markup(notif_id)
         res = await self.call("sendMessage", **params)
         return res["message_id"]
 
@@ -176,10 +203,10 @@ class Bot:
                         [SEEN, *ids])
             log.info("Прочитано уведомление %s", notif_id)
         await self.call("answerCallbackQuery", callback_query_id=cq["id"], text="Отмечено: увидено")
+        markup = self.notif_markup(notif_id, acked=True)
         for mid in db.loads(n["bot_msg_ids"], []):
             try:
-                await self.call("editMessageReplyMarkup", chat_id=self.owner, message_id=mid,
-                                reply_markup={"inline_keyboard": [[{"text": "✓ Прочитано", "callback_data": "noop"}]]})
+                await self.call("editMessageReplyMarkup", chat_id=self.owner, message_id=mid, reply_markup=markup)
             except RuntimeError:
                 pass  # старое или уже изменённое сообщение
         await self.sync_seen()
@@ -199,14 +226,8 @@ class Bot:
     async def sync_seen(self) -> None:
         pending = self.conn.execute(
             "SELECT id, message_ids FROM notifications WHERE state='acked' AND sheet_done=0").fetchall()
-        if not pending:
+        if not pending or not await self.ensure_sheets():
             return
-        if self.sheets is None:
-            try:
-                self.sheets = await asyncio.to_thread(Sheets)
-            except Exception as e:
-                log.error("Google Таблица недоступна: %s", e)
-                return
         for n in pending:
             try:
                 await asyncio.to_thread(with_retry, self.sheets.set_status, db.loads(n["message_ids"], []), SEEN)
@@ -225,6 +246,8 @@ class Bot:
             data = cq.get("data", "")
             if data.startswith("ack:"):
                 await self.ack(int(data[4:]), cq)
+            elif await self.replies.on_callback(data, cq):
+                pass
             else:
                 await self.call("answerCallbackQuery", callback_query_id=cq["id"])
             return
@@ -239,7 +262,8 @@ class Bot:
                                 text=f"Ваш id: {uid}. Впишите его в .env как OWNER_CHAT_ID и перезапустите бота.")
             return  # чужим не отвечаем
         if text.startswith("/start"):
-            await self.send("Бот единого инбокса на связи. Команды: /digest — сводка сейчас, /status — очередь.", None)
+            await self.send("Бот единого инбокса на связи. Команды: /digest — сводка сейчас, /status — очередь.\n"
+                            "Ответить: кнопка «✍️ Ответить» под уведомлением или реплай на уведомление.", None)
         elif text.startswith("/digest"):
             await self.digest(force=True)
         elif text.startswith("/status"):
@@ -247,7 +271,14 @@ class Bot:
             ne = c.execute("SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
             act = c.execute("SELECT COUNT(*) FROM notifications WHERE state='active' AND importance>=3").fetchone()[0]
             dg = c.execute("SELECT COUNT(*) FROM notifications WHERE state='digest'").fetchone()[0]
-            await self.send(f"Не оценено: {ne}\nВажных без «Прочитал»: {act}\nЖдут сводки: {dg}", None)
+            q = c.execute("SELECT COUNT(*) FROM outbox WHERE status IN (?,?)",
+                          (outbox.CONFIRMED, outbox.SENDING)).fetchone()[0]
+            await self.send(f"Не оценено: {ne}\nВажных без «Прочитал»: {act}\nЖдут сводки: {dg}\n"
+                            f"Ответов в очереди на отправку: {q}", None)
+        elif text and not text.startswith("/"):
+            if not await self.replies.on_text(text, msg):
+                await self.send("Чтобы ответить, нажмите «✍️ Ответить» под уведомлением "
+                                "или ответьте реплаем на само уведомление.", None)
 
     async def poll_loop(self) -> None:
         while True:
@@ -269,6 +300,8 @@ class Bot:
         while True:
             try:
                 await self.sync_answered()
+                await self.replies.sync()
+                await self.replies.poll_sheet()
                 await self.dispatch()
                 await self.digest()
                 await self.sync_seen()

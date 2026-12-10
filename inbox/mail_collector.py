@@ -9,6 +9,8 @@
   оценивается Claude с подсказкой; остальное — «письмо».
 - Дальше общий конвейер: строка во «Входящие» → debounce по отправителю →
   claude -p → уведомление.
+- Ответы, подтверждённые Глебом (очередь outbox), уходят через SMTP того ящика,
+  куда пришло письмо (mail_send.py).
 
 Запуск: .venv/bin/python -m inbox.mail_collector [--check]
 """
@@ -30,7 +32,7 @@ from imapclient.imapclient import SENT as SENT_FOLDER
 from imapclient import IMAPClient, SocketTimeout
 from imapclient.exceptions import IMAPClientError, LoginError
 
-from . import config, db, mail_migrations, otp
+from . import config, db, mail_migrations, mail_send, otp, outbox
 from .mail_accounts import Account, load_accounts
 from .mail_parse import IMG_EXT, ParsedMail, parse
 from .pipeline import Incoming, Pipeline
@@ -338,6 +340,12 @@ def main():
         for w in workers:
             w.start()
         log.info("Почта: запущено ящиков %d (%s)", len(workers), ", ".join(a.name for a in accounts))
+        by_name = {a.name: a for a in accounts}
+
+        async def send_reply(o: dict, target: dict) -> str:
+            return await asyncio.to_thread(mail_send.send, by_name[o["source"]], target, o["text"])
+
+        asyncio.create_task(outbox.Worker(pipe, set(by_name), send_reply).run())
         pipe.resume()
         await pipe.retry_loop()
 

@@ -63,6 +63,27 @@ CREATE TABLE IF NOT EXISTS chat_log (
     text TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chatlog ON chat_log(chat_key, ts);
+
+-- Ответы Глеба (этап 6). Бот или лист «Исходящие» кладут сюда подтверждённый текст,
+-- отправляет процесс, которому принадлежит источник: Telegram — сборщик (сессия Telethon),
+-- почта — сборщик почты (SMTP). Бот потом показывает итог.
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin TEXT NOT NULL,             -- bot / sheet
+    sheet_id TEXT UNIQUE,             -- id строки листа «Исходящие» (защита от повторной отправки)
+    target_id TEXT NOT NULL,          -- messages.id, на что отвечаем
+    source TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,             -- draft / confirmed / sending / sent / error / cancelled
+    result TEXT,
+    preview TEXT,                     -- текст предпросмотра в боте
+    bot_msg_id INTEGER,               -- сообщение бота с предпросмотром
+    notified INTEGER NOT NULL DEFAULT 0,  -- итог показан в боте / записан в лист
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, source);
 """
 
 

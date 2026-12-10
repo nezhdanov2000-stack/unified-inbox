@@ -31,6 +31,15 @@ KNOWN_HOSTS = {
     "mail.ru": "imap.mail.ru", "inbox.ru": "imap.mail.ru", "list.ru": "imap.mail.ru",
     "bk.ru": "imap.mail.ru", "internet.ru": "imap.mail.ru", "xmail.ru": "imap.mail.ru",
     "yandex.ru": "imap.yandex.ru", "ya.ru": "imap.yandex.ru", "yandex.com": "imap.yandex.ru",
+    "icloud.com": "imap.mail.me.com", "me.com": "imap.mail.me.com", "mac.com": "imap.mail.me.com",
+}
+
+# SMTP для ответов по серверу IMAP: (хост, порт). 465 — SSL сразу, 587 — STARTTLS.
+SMTP_BY_IMAP = {
+    GMAIL_HOST: ("smtp.gmail.com", 465),
+    "imap.mail.ru": ("smtp.mail.ru", 465),
+    "imap.yandex.ru": ("smtp.yandex.ru", 465),
+    "imap.mail.me.com": ("smtp.mail.me.com", 587),
 }
 
 
@@ -43,6 +52,8 @@ class Account:
     port: int = 993
     folder: str = "INBOX"
     sent_folder: str = ""   # пусто — найти по атрибуту SPECIAL-USE «Sent»
+    smtp_host: str = ""     # пусто — отвечать с этого ящика нельзя
+    smtp_port: int = 465
 
     @property
     def is_gmail(self) -> bool:
@@ -78,9 +89,13 @@ def load_accounts() -> tuple[list[Account], list[str]]:
         if missing:
             errors.append(f"{name}: не заданы {', '.join(missing)}")
             continue
+        smtp_host, smtp_port = SMTP_BY_IMAP.get(host, ("", 465))
+        smtp_host = _env(f"{p}_SMTP_HOST", smtp_host)
+        smtp_port = int(_env(f"{p}_SMTP_PORT", str(smtp_port)))
         accounts.append(Account(name=name, user=user, password=password, host=host,
                                 port=int(_env(f"{p}_PORT", "993")), folder=_env(f"{p}_FOLDER", "INBOX"),
-                                sent_folder=_env(f"{p}_SENT_FOLDER")))
+                                sent_folder=_env(f"{p}_SENT_FOLDER"),
+                                smtp_host=smtp_host, smtp_port=smtp_port))
     return accounts, errors
 
 

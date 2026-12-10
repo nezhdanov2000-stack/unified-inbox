@@ -5,7 +5,9 @@
 голос и видео расшифровываются, дальше общий конвейер (pipeline.py):
 debounce → claude -p → уведомление.
 
-Ничего не отправляет и не отмечает прочитанным.
+Сам ничего не отправляет. Исключение — ответы, которые Глеб подтвердил в боте
+или в листе «Исходящие» (очередь outbox, см. outbox.py): их этот процесс отправляет
+в тот же личный чат, потому что сессия Telethon есть только у него.
 Запуск: .venv/bin/python -m inbox.collector
 """
 import asyncio
@@ -16,7 +18,7 @@ import sys
 from telethon import TelegramClient, events
 from telethon.tl.types import User
 
-from . import config, db, media
+from . import config, db, media, outbox
 from .pipeline import Incoming, Pipeline
 
 log = logging.getLogger("collector")
@@ -135,6 +137,24 @@ class Collector:
         if n:
             log.info("Догоняю ответы: отмечено «отвечено» %d", n)
 
+    async def send_reply(self, o: dict, target: dict) -> str:
+        """Подтверждённый ответ в тот же личный чат (только туда, откуда пришло сообщение)."""
+        text = o["text"]
+        if len(text) > outbox.TG_MAX:
+            raise ValueError(f"текст длиннее {outbox.TG_MAX} символов")
+        chat_id = target["chat_id"]
+        try:
+            entity = await self.client.get_input_entity(chat_id)
+        except ValueError:
+            await self.client.get_dialogs(limit=200)  # подтянуть access_hash чата в кэш сессии
+            entity = await self.client.get_input_entity(chat_id)
+        try:  # как человек: сначала прочитать
+            await self.client.send_read_acknowledge(entity, max_id=target["msg_id"])
+        except Exception as e:
+            log.warning("Не отметилось прочитанным перед ответом: %s", e)
+        m = await self.client.send_message(entity, text, link_preview=False)
+        return f"отправлено в Telegram ({target['sender']}), сообщение {m.id}"
+
     async def run(self) -> None:
         await self.client.connect()
         if not await self.client.is_user_authorized():
@@ -162,6 +182,7 @@ class Collector:
         await self.catch_up()
         await self.catch_up_answers()
         asyncio.create_task(self.pipe.retry_loop())
+        asyncio.create_task(outbox.Worker(self.pipe, {SOURCE}, self.send_reply).run())
         self.pipe.resume()
         log.info("Сборщик запущен, жду сообщений")
         await self.client.run_until_disconnected()

@@ -158,6 +158,44 @@ class Sheets:
             if updates:
                 self.ws(INBOX).batch_update(updates, value_input_option="RAW")
 
+    def inbox_value(self, msg_id: str, field: str) -> str:
+        """Значение одной колонки строки «Входящих» (например, черновик, который Глеб поправил в таблице)."""
+        with self._lock:
+            hdr = self.headers(INBOX)
+            row = self._find_row(msg_id)
+            if row is None or INBOX_FIELDS[field] not in hdr:
+                return ""
+            return self.ws(INBOX).cell(row, hdr.index(INBOX_FIELDS[field]) + 1).value or ""
+
+    # ---------- «Исходящие» ----------
+    def outbox_rows(self) -> list[tuple[int, dict]]:
+        """(номер строки, {заголовок: значение}) для всех строк листа «Исходящие»."""
+        with self._lock:
+            values = self.ws(OUTBOX).get_all_values()
+        if not values:
+            return []
+        hdr = values[0]
+        self._headers[OUTBOX] = hdr
+        return [(i, dict(zip(hdr, r + [""] * (len(hdr) - len(r)))))
+                for i, r in enumerate(values[1:], start=2)]
+
+    def update_outbox(self, row: int, values: dict, expect_id: str | None = None) -> bool:
+        """Записывает колонки строки «Исходящих». Если expect_id задан и строка сдвинулась — ищет по id."""
+        with self._lock:
+            hdr = self.headers(OUTBOX)
+            ws = self.ws(OUTBOX)
+            if expect_id:
+                if (ws.cell(row, 1).value or "") != expect_id:
+                    cell = ws.find(expect_id, in_column=1, case_sensitive=True)
+                    if not cell:
+                        return False
+                    row = cell.row
+            updates = [{"range": f"{_col_letter(hdr.index(h) + 1)}{row}", "values": [[_cell(v)]]}
+                       for h, v in values.items() if h in hdr]
+            if updates:
+                ws.batch_update(updates, value_input_option="RAW")
+            return True
+
 
 def _cell(v) -> str | int:
     if v is None:
