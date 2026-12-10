@@ -4,7 +4,9 @@
 - «главная»: сколько ждёт ответа в каждом источнике (Telegram, WhatsApp, LINE,
   каждый почтовый ящик), кнопки ящиков, «🔴 Всё важное», «🗂 По темам»;
 - «список» ящика или темы: текстом, по группам важности (кто, сколько ждёт, тема),
-  под ним компактные кнопки «1 · Аня», чтобы открыть сообщение;
+  под ним компактные кнопки «1 · Аня», чтобы открыть сообщение; «☑️ Выбрать» превращает
+  номера в чекбоксы «☐ / ☑», и выбранное можно разом прочитать или (письма) убрать
+  в корзину — корзина после экрана подтверждения;
 - «карточка»: от кого, когда, суть, текст, черновик; ✍️ ответить, 📝 черновиком,
   👁 прочитано, ⬅️ назад;
 - ввод ответа и предпросмотр «Отправить / Переписать / Не отправлять»;
@@ -187,7 +189,7 @@ class Panel:
         self.st["flash"] = (self.st.get("flash") or [])[-3:] + [line]
 
     def go_home(self) -> None:
-        self.st.update(view="home", scope=None, page=0, item=None)
+        self.st.update(view="home", scope=None, page=0, item=None, sel=None)
 
     # ---------- данные ----------
     def items(self) -> list[Item]:
@@ -241,7 +243,7 @@ class Panel:
         view = self.st["view"]
         if view in ("detail", "trash") and not any(i.nid == self.st["item"] for i in items):
             view = self.st["view"] = "list" if self.st.get("scope") else "home"
-        if view == "list" and (not self.st.get("scope") or not self.in_scope(items, self.st["scope"])):
+        if view in ("list", "mtrash") and (not self.st.get("scope") or not self.in_scope(items, self.st["scope"])):
             self.go_home()
             view = "home"
         if view in ("reply", "preview"):
@@ -268,6 +270,8 @@ class Panel:
             text, kb = self._role()
         elif view == "pick":
             text, kb = self._pick()
+        elif view == "mtrash":
+            text, kb = self._multi_trash_confirm(items)
         elif view == "trash":
             text, kb = self._trash_confirm(next(i for i in items if i.nid == self.st["item"]))
         elif view == "topics":
@@ -368,6 +372,7 @@ class Panel:
         if scope.startswith("src:") and (acc := self.replies.mail.get(scope[4:])):
             lines.append(f"<i>{e(acc.user)}</i>")
         kb = []
+        sel = self._selection(shown)
         retry = self.st.get("retry")
         if retry and (o := self.replies.row(retry)) and o["status"] == "error":
             kb.append([_btn("🔁 Отправить неудавшийся ответ ещё раз", f"p:or:{retry}", RED)])
@@ -382,8 +387,15 @@ class Panel:
             src = f"{src_icon(it.src)} " if cross else ""
             cal = "📅 " if it.meeting else ""
             lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {cal}{e(it.topic)}")
-            nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
-        lines.append("\nНажмите номер, чтобы открыть 👇")
+            if sel is None:
+                nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
+            else:
+                on = it.nid in sel
+                nums.append(_btn(f"{'☑' if on else '☐'} {num} · {it.short}", f"p:sx:{it.nid}", GREEN if on else None))
+        if sel is None:
+            lines.append("\nНажмите номер, чтобы открыть 👇")
+        else:
+            lines.append(f"\n☑️ <b>Выбор:</b> отметьте номера 👇 Выбрано: {len(sel)}")
         if pages > 1:
             lines[-1] += f"  <i>(стр. {page + 1} из {pages})</i>"
         kb += [nums[i:i + 3] for i in range(0, len(nums), 3)]
@@ -391,11 +403,75 @@ class Panel:
             kb.append([_btn("◀️ Назад" if page > 0 else "·", f"p:pg:{page - 1}" if page > 0 else "p:noop"),
                        _btn("Дальше ▶️" if page < pages - 1 else "·",
                             f"p:pg:{page + 1}" if page < pages - 1 else "p:noop")])
+        if sel is not None:
+            page_ids = [it.nid for it in shown[page * PAGE:(page + 1) * PAGE]]
+            all_on = bool(page_ids) and all(n in sel for n in page_ids)
+            kb.append([_btn("☐ Снять на странице" if all_on else "☑ Все на странице", "p:sa"),
+                       _btn("✖️ Отмена", "p:sc")])
+            if sel:
+                row = [_btn(f"👁 Прочитать ({len(sel)})", "p:sr", GREEN)]
+                n_trash = len(self._trashable(shown, sel))
+                if n_trash:
+                    row.append(_btn(f"🗑 В корзину ({n_trash})", "p:st", RED))
+                kb.append(row)
+            return "\n".join(lines), kb
         low = sum(1 for i in shown if i.imp <= 2)
+        row = []
         if low:
-            kb.append([_btn(f"⚪ Прочитать здесь неважное ({low})", "p:ra", GREEN)])
+            row.append(_btn(f"⚪ Прочитать неважное ({low})", "p:ra", GREEN))
+        row.append(_btn("☑️ Выбрать", "p:sm", BLUE))
+        kb.append(row)
         kb.append([_btn("⬅️ На главную", "p:h"), _btn("🔄 Обновить", "p:u")])
         return "\n".join(lines), kb
+
+    # ---------- выбор нескольких ----------
+    def _selection(self, shown: list[Item]) -> list[int] | None:
+        """Выбранные строки (None — режим выбора выключен). Пропавшие из списка выкидываются."""
+        sel = self.st.get("sel")
+        if sel is None:
+            return None
+        ids = {i.nid for i in shown}
+        sel = self.st["sel"] = [n for n in sel if n in ids]
+        return sel
+
+    def _trashable(self, shown: list[Item], sel: list[int]) -> list[Item]:
+        return [i for i in shown if i.nid in sel and self.replies.can_trash(i.last)]
+
+    def _multi_trash_confirm(self, items: list[Item]) -> tuple[str, list]:
+        shown = self.in_scope(items, self.st.get("scope"))
+        its = self._trashable(shown, self._selection(shown) or [])
+        if not its:
+            self.st["view"] = "list"
+            return self._list(items)
+        n = sum(len([m for m in i.msgs if m["status"] not in CLOSED]) for i in its)
+        lines = [f"🗑 <b>Переместить в корзину: {n} {plural(n, 'письмо', 'письма', 'писем')}?</b>", ""]
+        for i in its[:15]:
+            subj = (db.loads(i.last.get("meta"), {}) or {}).get("subject") or "(без темы)"
+            lines.append(f"✉️ {e(src_name(i.src))} · <b>{e(i.name)}</b> — {e(words(subj, 8))}")
+        if len(its) > 15:
+            lines.append(f"…и ещё {len(its) - 15}")
+        skipped = len(self.st.get("sel") or []) - len(its)
+        if skipped:
+            lines.append(f"\n<i>Сообщения из мессенджеров ({skipped}) в корзину не идут: их можно только прочитать.</i>")
+        lines += ["", "<i>Навсегда ничего не удаляется: письма можно вернуть из «Корзины» ящика "
+                      "(Gmail хранит её 30 дней).</i>"]
+        return "\n".join(lines), [[_btn(f"🗑 Да, в корзину ({n})", "p:sty", RED)],
+                                   [_btn("⬅️ Назад к выбору", "p:sb")]]
+
+    async def _trash_selected(self) -> str:
+        shown = self.in_scope(self.items(), self.st.get("scope"))
+        its = self._trashable(shown, self._selection(shown) or [])
+        ok, errs = 0, []
+        for it in its:
+            self.st["flash"] = []
+            res = await self._trash(it.nid)
+            if res == "Перемещено в корзину":
+                ok += 1
+            else:
+                errs.append(f"❌ {it.name}: " + ("; ".join(self.st.get("flash") or []) or res))
+        self.st["flash"] = ([f"🗑 В корзине: {ok} из {len(its)}"] + errs)[-4:]
+        self.st.update(view="list", sel=None)
+        return "Готово" if not errs else "Не всё получилось"
 
     def _detail(self, it: Item) -> tuple[str, list]:
         last = it.last
@@ -858,9 +934,9 @@ class Panel:
             elif act == "h":
                 self.go_home()
             elif act == "s" and sarg:
-                st.update(view="list", scope=f"src:{sarg}", page=0)
+                st.update(view="list", scope=f"src:{sarg}", page=0, sel=None)
             elif act == "f" and sarg in dict(FILTERS):
-                st.update(view="list", scope=f"f:{sarg}", page=0)
+                st.update(view="list", scope=f"f:{sarg}", page=0, sel=None)
             elif act == "del" and arg:
                 st.update(view="trash", item=arg)
             elif act == "delok" and arg:
@@ -951,6 +1027,37 @@ class Panel:
                     self.go_home()
             elif act == "pg" and arg is not None:
                 st.update(page=arg, view="list")
+            elif act == "sm":
+                st.update(view="list", sel=[])
+            elif act == "sc":
+                st.update(view="list", sel=None)
+            elif act == "sx" and arg:
+                sel = st.get("sel")
+                if sel is not None:
+                    st["sel"] = [n for n in sel if n != arg] if arg in sel else sel + [arg]
+                st["view"] = "list"
+            elif act == "sa":
+                shown = self.in_scope(self.items(), st.get("scope"))
+                page_ids = [i.nid for i in shown[st["page"] * PAGE:(st["page"] + 1) * PAGE]]
+                sel = st.get("sel") or []
+                if page_ids and all(n in sel for n in page_ids):
+                    st["sel"] = [n for n in sel if n not in page_ids]
+                else:
+                    st["sel"] = sel + [n for n in page_ids if n not in sel]
+                st["view"] = "list"
+            elif act == "sr":
+                sel = list(st.get("sel") or [])
+                n = await self.bot.ack(sel)
+                self.flash(f"👁 Прочитано: {n}")
+                toast = f"Прочитано: {n}"
+                st.update(view="list", sel=None)
+            elif act == "st":
+                if st.get("sel"):
+                    st["view"] = "mtrash"
+            elif act == "sty":
+                toast = await self._trash_selected()
+            elif act == "sb":
+                st["view"] = "list"
             elif act == "u":
                 pass
             elif act == "x":
