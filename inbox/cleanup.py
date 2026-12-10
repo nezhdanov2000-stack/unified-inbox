@@ -22,7 +22,7 @@ from .sheets import INBOX, INBOX_FIELDS, Sheets, with_retry
 
 log = logging.getLogger("cleanup")
 
-DONE_STATUSES = {"увидено", "отвечено"}
+DONE_STATUSES = {"увидено", "отвечено", "в корзине"}
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 

@@ -19,8 +19,9 @@ import logging
 import re
 from datetime import datetime
 
-from . import db
+from . import db, mail_trash
 from .pipeline import lesson_str
+from .sheets import with_retry
 
 log = logging.getLogger("notifier.panel")
 
@@ -37,6 +38,7 @@ SRC_ORDER = {"telegram": 0, "whatsapp": 1, "line": 2}
 IMP_LABEL = ("🔴 <b>Важное</b>", "🟡 <b>Среднее</b>", "⚪ <b>Неважное</b>")
 GROUP_WORDS = (("важное", "важных", "важных"), ("среднее", "средних", "средних"),
                ("неважное", "неважных", "неважных"))
+CLOSED = ("отвечено", "увидено", TRASHED := "в корзине")
 REFRESH_EVERY = 10 * 60  # «сколько ждёт» устаревает — тихо обновлять
 
 e = html.escape
@@ -168,7 +170,7 @@ class Panel:
                 continue
             msgs = [dict(r) for r in self.conn.execute(
                 f"SELECT * FROM messages WHERE id IN ({','.join('?' * len(ids))}) ORDER BY ts, msg_id", ids)]
-            if not msgs or all(m["status"] in ("отвечено", "увидено") for m in msgs):
+            if not msgs or all(m["status"] in CLOSED for m in msgs):
                 continue
             out.append(Item(n, msgs))
         out.sort(key=lambda it: (group_of(it.imp), -it.imp, it.first_ts))
@@ -207,7 +209,7 @@ class Panel:
     def render(self) -> tuple[str, dict]:
         items = self.items()
         view = self.st["view"]
-        if view == "detail" and not any(i.nid == self.st["item"] for i in items):
+        if view in ("detail", "trash") and not any(i.nid == self.st["item"] for i in items):
             view = self.st["view"] = "list" if self.st.get("scope") else "home"
         if view == "list" and (not self.st.get("scope") or not self.in_scope(items, self.st["scope"])):
             self.go_home()
@@ -224,6 +226,8 @@ class Panel:
             text, kb = self._reply_prompt()
         elif view == "preview":
             text, kb = self._preview()
+        elif view == "trash":
+            text, kb = self._trash_confirm(next(i for i in items if i.nid == self.st["item"]))
         elif view == "topics":
             text, kb = self._topics(items)
         elif view == "list":
@@ -354,9 +358,25 @@ class Panel:
             if draft:
                 row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}", BLUE))
             kb.append(row)
-        kb.append([_btn("👁 Прочитано, убрать", f"p:r:{it.nid}", BLUE)])
+        row = [_btn("👁 Прочитано, убрать", f"p:r:{it.nid}", BLUE)]
+        if self.replies.can_trash(it.last):
+            row.append(_btn("🗑 В корзину", f"p:del:{it.nid}", RED))
+        kb.append(row)
         kb.append([_btn("⬅️ К списку" if self.st.get("scope") else "⬅️ На главную", "p:b")])
         return full, kb
+
+    def _trash_confirm(self, it: Item) -> tuple[str, list]:
+        mails = [m for m in it.msgs if m["status"] not in CLOSED]
+        n = len(mails)
+        lines = [f"🗑 <b>Переместить {'письмо' if n == 1 else f'{n} {plural(n, "письмо", "письма", "писем")}'} в корзину?</b>",
+                 "", f"👤 {e(it.last['sender'])}", f"✉️ Ящик: {e(src_name(it.src))}"]
+        for m in mails[:5]:
+            subj = (db.loads(m.get("meta"), {}) or {}).get("subject") or "(без темы)"
+            lines.append(f"📨 {e(subj)}")
+        lines += ["", "<i>Навсегда ничего не удаляется: письмо можно вернуть из «Корзины» ящика "
+                      "(Gmail хранит её 30 дней).</i>"]
+        return "\n".join(lines), [[_btn("🗑 Да, в корзину", f"p:delok:{it.nid}", RED)],
+                                  [_btn("⬅️ Отмена", f"p:i:{it.nid}")]]
 
     def _reply_prompt(self) -> tuple[str, list]:
         o = self.replies.row(self.st["oid"])
@@ -465,6 +485,10 @@ class Panel:
                 st.update(view="list", scope=f"src:{sarg}", page=0)
             elif act == "f" and sarg in dict(FILTERS):
                 st.update(view="list", scope=f"f:{sarg}", page=0)
+            elif act == "del" and arg:
+                st.update(view="trash", item=arg)
+            elif act == "delok" and arg:
+                toast = await self._trash(arg)
             elif act == "t":
                 st["view"] = "topics"
             elif act == "i" and arg:
@@ -515,6 +539,45 @@ class Panel:
             await self.bot.call("answerCallbackQuery", callback_query_id=cq["id"], text=text)
         except RuntimeError:
             pass
+
+    async def _trash(self, nid: int) -> str:
+        """Письма строки → «Корзина» их ящика; статус «в корзине» в базе и таблице."""
+        it = next((i for i in self.items() if i.nid == nid), None)
+        back = "list" if self.st.get("scope") else "home"
+        if it is None or not self.replies.can_trash(it.last):
+            self.st["view"] = back
+            return "Уже не актуально"
+        acc = self.replies.mail[it.src]
+        moved, err = [], None
+        for m in it.msgs:
+            if m["status"] in CLOSED:
+                continue
+            try:
+                folder = await asyncio.to_thread(mail_trash.move_to_trash, acc, m)
+                moved.append(m["id"])
+            except Exception as ex:
+                err = f"{type(ex).__name__}: {str(ex)[:200]}"
+                log.error("В корзину не переместилось %s: %s", m["id"], err)
+                break
+        if moved:
+            q = ",".join("?" * len(moved))
+            with db.tx(self.conn):
+                self.conn.execute(f"UPDATE messages SET status=? WHERE id IN ({q})", (TRASHED, *moved))
+                if len(moved) == len([m for m in it.msgs if m["status"] not in CLOSED]):
+                    self.conn.execute("UPDATE notifications SET state='done', next_at=NULL WHERE id=?", (nid,))
+            asyncio.create_task(self._sheet_status(moved, TRASHED))
+            self.flash(f"🗑 В корзине ({folder}): {it.name}" + (f", писем: {len(moved)}" if len(moved) > 1 else ""))
+        if err:
+            self.flash(f"❌ Не переместилось: {err}")
+        self.st["view"] = back if not err else "detail"
+        return "Перемещено в корзину" if moved and not err else "Не получилось"
+
+    async def _sheet_status(self, ids: list[str], status: str) -> None:
+        if await self.bot.ensure_sheets():
+            try:
+                await asyncio.to_thread(with_retry, self.bot.sheets.set_status, ids, status)
+            except Exception as ex:
+                log.error("Статус «%s» не записался в таблицу: %s", status, ex)
 
     async def _start_reply(self, nid: int, use_draft: bool) -> str:
         target = self.replies.target_of_notif(nid)

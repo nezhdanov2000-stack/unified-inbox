@@ -51,6 +51,10 @@ class Replies:
     def replyable(self, notif_id: int) -> bool:
         return self.block(self.target_of_notif(notif_id)) is None
 
+    def can_trash(self, row) -> bool:
+        """Письмо из настроенного ящика — его можно переместить в «Корзину»."""
+        return row is not None and row["source"] in self.mail and outbox.is_mail_row(row)
+
     def row(self, oid):
         r = self.conn.execute("SELECT * FROM outbox WHERE id=?", (oid,)).fetchone()
         return dict(r) if r else None
