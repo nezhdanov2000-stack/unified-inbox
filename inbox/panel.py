@@ -4,7 +4,7 @@
 - «главная»: сколько ждёт ответа в каждом источнике (Telegram, WhatsApp, LINE,
   каждый почтовый ящик), кнопки ящиков, «🔴 Всё важное», «🗂 По темам»;
 - «список» ящика или темы: текстом, по группам важности (кто, сколько ждёт, тема),
-  под ним компактные кнопки «1 · Аня», чтобы открыть сообщение; «☑️ Выбрать» превращает
+  под ним кнопки-номера сеткой, как цифровая клавиатура, чтобы открыть сообщение; «☑️ Выбрать» превращает
   номера в чекбоксы «☐ / ☑», и выбранное можно разом прочитать или (письма) убрать
   в корзину — корзина после экрана подтверждения;
 - «карточка»: от кого, когда, суть, текст, черновик; ✍️ ответить, 📝 черновиком,
@@ -109,6 +109,15 @@ def counts_line(items) -> str:
 
 # Цвет кнопок (Bot API 9.4): у цветной кнопки сплошная заливка, она читается на любых обоях.
 RED, BLUE, GREEN = "danger", "primary", "success"
+
+
+def grid(btns: list, per_row: int = 4) -> list[list]:
+    """Ровная сетка, как цифровая клавиатура: строки поровну (8 → 4+4, 7 → 4+3, 5 → 3+2)."""
+    if not btns:
+        return []
+    rows = -(-len(btns) // per_row)
+    size = -(-len(btns) // rows)
+    return [btns[i:i + size] for i in range(0, len(btns), size)]
 
 
 def _btn(text, data, style=None):
@@ -388,21 +397,24 @@ class Panel:
             cal = "📅 " if it.meeting else ""
             lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {cal}{e(it.topic)}")
             if sel is None:
-                nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
+                nums.append(_btn(str(num), f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
             else:
                 on = it.nid in sel
-                nums.append(_btn(f"{'☑' if on else '☐'} {num} · {it.short}", f"p:sx:{it.nid}", GREEN if on else None))
+                nums.append(_btn(f"{'☑' if on else '☐'} {num}", f"p:sx:{it.nid}", GREEN if on else None))
         if sel is None:
             lines.append("\nНажмите номер, чтобы открыть 👇")
         else:
             lines.append(f"\n☑️ <b>Выбор:</b> отметьте номера 👇 Выбрано: {len(sel)}")
         if pages > 1:
             lines[-1] += f"  <i>(стр. {page + 1} из {pages})</i>"
-        kb += [nums[i:i + 3] for i in range(0, len(nums), 3)]
-        if pages > 1:
-            kb.append([_btn("◀️ Назад" if page > 0 else "·", f"p:pg:{page - 1}" if page > 0 else "p:noop"),
-                       _btn("Дальше ▶️" if page < pages - 1 else "·",
-                            f"p:pg:{page + 1}" if page < pages - 1 else "p:noop")])
+        kb += grid(nums)
+        nav = []
+        if page > 0:
+            nav.append(_btn("◀️ Назад", f"p:pg:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_btn("Дальше ▶️", f"p:pg:{page + 1}"))
+        if nav:
+            kb.append(nav)
         if sel is not None:
             page_ids = [it.nid for it in shown[page * PAGE:(page + 1) * PAGE]]
             all_on = bool(page_ids) and all(n in sel for n in page_ids)

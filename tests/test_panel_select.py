@@ -74,20 +74,35 @@ class SelectTest(unittest.TestCase):
         text, kb = self.panel.render()
         names = self.names(kb)
         self.assertIn("☑️ Выбрать", names)
-        self.assertTrue(any(n.startswith("1 · ") for n in names))
+        self.assertTrue(any(n == "1" for n in names))
         self.assertIn("Нажмите номер, чтобы открыть", text)
+
+    def test_keypad_grid_and_no_dot(self):
+        from inbox.panel import grid
+        self.assertEqual([len(r) for r in grid(list(range(8)))], [4, 4])
+        self.assertEqual([len(r) for r in grid(list(range(7)))], [4, 3])
+        self.assertEqual([len(r) for r in grid(list(range(5)))], [3, 2])
+        self.assertEqual([len(r) for r in grid(list(range(3)))], [3])
+        text, kb = self.panel.render()
+        rows = [[b["text"] for b in r] for r in kb["inline_keyboard"]]
+        self.assertEqual(rows[0], ["1", "2", "3", "4"])
+        self.assertEqual(rows[1], ["5", "6", "7", "8"])
+        self.assertEqual(rows[2], ["Дальше ▶️"])  # на первой странице без «·»
+        self.assertNotIn("·", self.names(kb))
+        text, kb = self.press("p:pg:1")
+        self.assertIn(["◀️ Назад"], [[b["text"] for b in r] for r in kb["inline_keyboard"]])
 
     def test_toggle_and_read(self):
         text, kb = self.press("p:sm")
         names = self.names(kb)
-        self.assertTrue(all(not n.startswith("1 · ") for n in names))
-        self.assertTrue(any(n.startswith("☐ 1 · ") for n in names))
+        self.assertTrue(all(not n == "1" for n in names))
+        self.assertTrue(any(n == "☐ 1" for n in names))
         self.assertNotIn("👁 Прочитать (0)", names)  # пока ничего не выбрано — действий нет
         self.press(f"p:sx:{self.order[0]}")
         text, kb = self.press(f"p:sx:{self.order[1]}")
         names = self.names(kb)
-        self.assertTrue(any(n.startswith("☑ 1 · ") for n in names))
-        self.assertTrue(any(n.startswith("☐ 3 · ") for n in names))
+        self.assertTrue(any(n == "☑ 1" for n in names))
+        self.assertTrue(any(n == "☐ 3" for n in names))
         self.assertIn("👁 Прочитать (2)", names)
         self.assertIn("🗑 В корзину (2)", names)
         text, kb = self.press(f"p:sx:{self.order[1]}")  # снять галочку
