@@ -7,10 +7,12 @@ so that other flagged emails are not wiped by a general EXPUNGE.
 """
 import logging
 import shlex
+import time
 from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 
 from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, ProtocolError
 from imapclient.imapclient import ALL, ARCHIVE, SEEN, TRASH
 
 from .mail_accounts import Account
@@ -19,7 +21,9 @@ from .mail_send import TIMEOUT
 log = logging.getLogger("mail.actions")
 
 TRASH_CMD, READ_CMD, MOVE_CMD, ARCHIVE_CMD = "trash", "read", "move", "archive"
-CHUNK = 500
+CHUNK = 500  # for SEARCH and flags
+MOVE_BATCH = 50  # Gmail refuses big MOVE/COPY commands with "System Error (Failure)"
+MOVE_PAUSE = 0.5  # seconds between move batches
 ARCHIVE_NAMES = ("Archive", "Архив", "Archives")  # matches Russian and English folder names on the server
 
 
@@ -118,18 +122,72 @@ def _dest(c: IMAPClient, action: str, arg: str, src: str) -> str:
     raise ValueError(action)
 
 
-def _move(c: IMAPClient, uids: list[int], dest: str) -> None:
+class PartialMove(RuntimeError):
+    """Some emails were moved, then the server refused the rest or the connection broke."""
+
+    def __init__(self, moved: list[int], failed: list[int], dest: str, error: str):
+        self.moved, self.failed, self.dest, self.error = moved, failed, dest, error
+        super().__init__(f"moved {len(moved)}, not moved {len(failed)}: {error}")
+
+
+def _move_cmd(c: IMAPClient, uids: list[int], dest: str) -> None:
     if c.has_capability("MOVE"):
-        for i in range(0, len(uids), CHUNK):
-            c.move(uids[i:i + CHUNK], dest)
+        c.move(uids, dest)
         return
     if not c.has_capability("UIDPLUS"):
         raise RuntimeError("server supports neither MOVE nor UIDPLUS: cannot move safely")
-    for i in range(0, len(uids), CHUNK):
-        part = uids[i:i + CHUNK]
-        c.copy(part, dest)  # on exception the emails stay in place
-        c.delete_messages(part)
-        c.uid_expunge(part)  # only these emails
+    c.copy(uids, dest)  # on exception the emails stay in place
+    c.delete_messages(uids)
+    c.uid_expunge(uids)  # only these emails
+
+
+def _move(c: IMAPClient, uids: list[int], dest: str, batch: int = MOVE_BATCH,
+          pause: float = MOVE_PAUSE) -> list[int]:
+    """Moves in batches of `batch`. A batch the server refuses is split in half and retried,
+    down to single emails. A batch that fails completely stops the run. A broken connection
+    stops it at once. → moved uids; raises PartialMove if anything was not moved."""
+    moved: list[int] = []
+    failed: list[int] = []
+    errors: list[str] = []
+
+    def one(part: list[int]) -> None:
+        try:
+            _move_cmd(c, part, dest)
+            moved.extend(part)
+        except (IMAPClientAbortError, ProtocolError, OSError):
+            raise  # connection is gone: no retries on it
+        except IMAPClientError as e:
+            errors.append(str(e))
+            if len(part) == 1:
+                failed.extend(part)
+                return
+            log.warning("move of %d emails refused (%s): splitting", len(part), e)
+            mid = len(part) // 2
+            one(part[:mid])
+            one(part[mid:])
+
+    if not c.has_capability("MOVE") and not c.has_capability("UIDPLUS"):
+        raise RuntimeError("server supports neither MOVE nor UIDPLUS: cannot move safely")
+    for i in range(0, len(uids), batch):
+        part = uids[i:i + batch]
+        if i and pause:
+            time.sleep(pause)
+        before = len(moved)
+        try:
+            one(part)
+        except Exception as e:
+            rest = [u for u in uids if u not in set(moved)]
+            if not moved:
+                raise
+            raise PartialMove(moved, rest, dest, f"{type(e).__name__}: {e}") from e
+        if len(moved) == before:  # the whole batch was refused, even one by one: stop
+            rest = [u for u in uids if u not in set(moved)]
+            if not moved:
+                raise RuntimeError(f"move failed: {errors[-1] if errors else 'refused'}")
+            raise PartialMove(moved, rest, dest, errors[-1] if errors else "refused")
+    if failed:
+        raise PartialMove(moved, failed, dest, errors[-1] if errors else "refused")
+    return moved
 
 
 def apply(acc: Account, action: str, folder: str, uidvalidity: int, uids: list[int], arg: str = "") -> tuple[list[int], str]:
@@ -152,6 +210,11 @@ def apply(acc: Account, action: str, folder: str, uidvalidity: int, uids: list[i
             for i in range(0, len(present), CHUNK):
                 c.add_flags(present[i:i + CHUNK], [SEEN])
         else:
-            _move(c, present, dest)
+            try:
+                _move(c, present, dest)
+            except PartialMove as e:
+                log.warning("%s: %s moved %d of %d emails from \"%s\" → \"%s\": %s", acc.name, action,
+                            len(e.moved), len(present), folder, dest, e.error)
+                raise
     log.info("%s: %s %d emails from \"%s\"%s", acc.name, action, len(present), folder, f" → \"{dest}\"" if dest else "")
     return present, dest

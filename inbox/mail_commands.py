@@ -237,6 +237,14 @@ class Commands:
         try:
             done, dest = await asyncio.to_thread(A.apply, acc, cmd["action"], loc["folder"],
                                                  loc["uidvalidity"], loc["uids"], cmd["arg"])
+        except A.PartialMove as e:
+            msg = (f"{acc.name}: {letters(len(e.moved))} → \"{e.dest}\", {letters(len(e.failed))} not moved"
+                   f" ({e.error[:200]}). Create the row again to retry the rest: the search finds only what is left.")
+            log.error("\"Outbox\" %s: %s", sid, msg)
+            self.save(sid, {"sig": sig, "stage": "error", "result": msg})
+            await self.write(sh, rownum, sid, ERROR, msg)
+            await self.close_rows(acc.name, loc["folder"], loc["uidvalidity"], e.moved, ROW_STATUS[cmd["action"]])
+            return
         except Exception as e:
             msg = f"{type(e).__name__}: {str(e)[:300]}"
             log.error("\"Outbox\" %s: %s", sid, msg)
