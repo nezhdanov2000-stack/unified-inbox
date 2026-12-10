@@ -95,8 +95,15 @@ def counts_line(items) -> str:
                       for g, (icon, n) in enumerate(zip(("🔴", "🟡", "⚪"), cnt)) if n)
 
 
-def _btn(text, data):
-    return {"text": text, "callback_data": data}
+# Цвет кнопок (Bot API 9.4): у цветной кнопки сплошная заливка, она читается на любых обоях.
+RED, BLUE, GREEN = "danger", "primary", "success"
+
+
+def _btn(text, data, style=None):
+    b = {"text": text, "callback_data": data}
+    if style:
+        b["style"] = style
+    return b
 
 
 class Item:
@@ -202,7 +209,7 @@ class Panel:
         view = self.st["view"]
         if view == "detail" and not any(i.nid == self.st["item"] for i in items):
             view = self.st["view"] = "list" if self.st.get("scope") else "home"
-        if view == "list" and not self.in_scope(items, self.st.get("scope")):
+        if view == "list" and (not self.st.get("scope") or not self.in_scope(items, self.st["scope"])):
             self.go_home()
             view = "home"
         if view in ("reply", "preview"):
@@ -224,7 +231,7 @@ class Panel:
         else:
             text, kb = self._home(items)
         if self.alerts():
-            kb.append([_btn("✓ Понял, убрать предупреждение", "p:x")])
+            kb.append([_btn("✓ Понял, убрать предупреждение", "p:x", RED)])
         full = ("\n".join(top) + "\n\n" if top else "") + text
         if len(full) > MAX_LEN:  # не должно случаться: тексты режутся заранее
             full = e(re.sub(r"<[^>]+>", "", html.unescape(full))[:MAX_LEN - 1]) + "…"
@@ -244,7 +251,7 @@ class Panel:
             imp = sum(1 for i in its if i.imp >= 4)
             mark = f"  🔴 {imp}" if imp else ""
             lines.append(f"{src_icon(src)} <b>{e(src_name(src))}</b> — {len(its)}{mark}")
-            row.append(_btn(f"{src_icon(src)} {src_name(src)} · {len(its)}", f"p:s:{src}"))
+            row.append(_btn(f"{src_icon(src)} {src_name(src)} · {len(its)}", f"p:s:{src}", RED if imp else BLUE))
             if len(row) == 2:
                 kb.append(row)
                 row = []
@@ -254,12 +261,12 @@ class Panel:
         imp = sum(1 for i in items if i.imp >= 4)
         extra = []
         if imp:
-            extra.append(_btn(f"🔴 Всё важное · {imp}", "p:f:imp"))
-        extra.append(_btn("🗂 По темам", "p:t"))
+            extra.append(_btn(f"🔴 Всё важное · {imp}", "p:f:imp", RED))
+        extra.append(_btn("🗂 По темам", "p:t", BLUE))
         kb.append(extra)
         low = sum(1 for i in items if i.imp <= 2)
         if low:
-            kb.append([_btn(f"⚪ Прочитать всё неважное ({low})", "p:ra")])
+            kb.append([_btn(f"⚪ Прочитать всё неважное ({low})", "p:ra", GREEN)])
         kb.append([_btn("🔄 Обновить", "p:u")])
         return "\n".join(lines), kb
 
@@ -267,7 +274,7 @@ class Panel:
         kb = []
         for k, title in FILTERS[1:]:
             n = len(self.in_scope(items, f"f:{k}"))
-            kb.append([_btn(f"{title} · {n}", f"p:f:{k}" if n else "p:noop")])
+            kb.append([_btn(f"{title} · {n}", f"p:f:{k}" if n else "p:noop", BLUE if n else None)])
         kb.append([_btn("⬅️ На главную", "p:h")])
         return "🗂 <b>По темам</b>\n\nТемы определяет Claude при оценке сообщения.", kb
 
@@ -282,7 +289,7 @@ class Panel:
         kb = []
         retry = self.st.get("retry")
         if retry and (o := self.replies.row(retry)) and o["status"] == "error":
-            kb.append([_btn("🔁 Отправить неудавшийся ответ ещё раз", f"p:or:{retry}")])
+            kb.append([_btn("🔁 Отправить неудавшийся ответ ещё раз", f"p:or:{retry}", RED)])
         cross = not scope.startswith("src:")
         cur_group, nums = None, []
         for num, it in enumerate(shown[page * PAGE:(page + 1) * PAGE], start=page * PAGE + 1):
@@ -293,7 +300,7 @@ class Panel:
                 cur_group = g
             src = f"{src_icon(it.src)} " if cross else ""
             lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {e(it.topic)}")
-            nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}"))
+            nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}", RED if it.imp >= 4 else BLUE))
         lines.append("\nНажмите номер, чтобы открыть 👇")
         if pages > 1:
             lines[-1] += f"  <i>(стр. {page + 1} из {pages})</i>"
@@ -304,7 +311,7 @@ class Panel:
                             f"p:pg:{page + 1}" if page < pages - 1 else "p:noop")])
         low = sum(1 for i in shown if i.imp <= 2)
         if low:
-            kb.append([_btn(f"⚪ Прочитать здесь неважное ({low})", "p:ra")])
+            kb.append([_btn(f"⚪ Прочитать здесь неважное ({low})", "p:ra", GREEN)])
         kb.append([_btn("⬅️ На главную", "p:h"), _btn("🔄 Обновить", "p:u")])
         return "\n".join(lines), kb
 
@@ -343,11 +350,11 @@ class Panel:
         full = f"{head}\n\n💬 <b>Сообщение:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
         kb = []
         if self.replies.replyable(it.nid):
-            row = [_btn("✍️ Ответить", f"p:a:{it.nid}")]
+            row = [_btn("✍️ Ответить", f"p:a:{it.nid}", GREEN)]
             if draft:
-                row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}"))
+                row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}", BLUE))
             kb.append(row)
-        kb.append([_btn("👁 Прочитано, убрать", f"p:r:{it.nid}")])
+        kb.append([_btn("👁 Прочитано, убрать", f"p:r:{it.nid}", BLUE)])
         kb.append([_btn("⬅️ К списку" if self.st.get("scope") else "⬅️ На главную", "p:b")])
         return full, kb
 
@@ -362,7 +369,7 @@ class Panel:
             lines.append(f"\nСейчас написано:\n<blockquote>{e(o['text'][:1500])}</blockquote>")
         lines += ["", "Напишите ответ <b>обычным сообщением</b> прямо сюда, в этот чат.",
                   "Перед отправкой я покажу, как он будет выглядеть. Без вашего «Отправить» ничего не уйдёт."]
-        return "\n".join(lines), [[_btn("📝 Взять черновик", f"p:od:{o['id']}")],
+        return "\n".join(lines), [[_btn("📝 Взять черновик", f"p:od:{o['id']}", BLUE)],
                                   [_btn("⬅️ Не отвечать", f"p:oc:{o['id']}")]]
 
     def _preview(self) -> tuple[str, list]:
@@ -373,8 +380,8 @@ class Panel:
             + f"\n\n<blockquote>{e(body)}</blockquote>"
         kb = []
         if self.st.get("can_send"):
-            kb.append([_btn("✅ Отправить", f"p:os:{o['id']}")])
-        kb.append([_btn("✏️ Переписать", f"p:oe:{o['id']}"), _btn("✖️ Не отправлять", f"p:oc:{o['id']}")])
+            kb.append([_btn("✅ Отправить", f"p:os:{o['id']}", GREEN)])
+        kb.append([_btn("✏️ Переписать", f"p:oe:{o['id']}", BLUE), _btn("✖️ Не отправлять", f"p:oc:{o['id']}", RED)])
         return text, kb
 
     # ---------- Bot API ----------
