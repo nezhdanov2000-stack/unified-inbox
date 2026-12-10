@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS notifications (
     sheet_done INTEGER NOT NULL DEFAULT 0    -- статус «увидено» записан в таблицу
 );
 CREATE INDEX IF NOT EXISTS idx_notif_state ON notifications(state, next_at);
+
+-- Короткая лента переписки для контекста оценки там, где историю нельзя
+-- запросить у сервера (WhatsApp): входящие и то, что Глеб написал с телефона.
+CREATE TABLE IF NOT EXISTS chat_log (
+    chat_key TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    who TEXT NOT NULL,                -- me / them
+    text TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chatlog ON chat_log(chat_key, ts);
 """
 
 

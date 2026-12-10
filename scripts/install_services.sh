@@ -2,16 +2,43 @@
 # Ставит и запускает user-сервисы systemd. sudo не нужен.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p ~/.config/systemd/user
-cp "$PWD/systemd/inbox-collector.service" ~/.config/systemd/user/
-cp "$PWD/systemd/inbox-notifier.service" ~/.config/systemd/user/
-cp "$PWD/systemd/inbox-mail.service" ~/.config/systemd/user/
-cp "$PWD/systemd/inbox-cleanup.service" "$PWD/systemd/inbox-cleanup.timer" ~/.config/systemd/user/
+UNITS=~/.config/systemd/user
+mkdir -p "$UNITS"
+cp "$PWD/systemd/inbox-collector.service" "$UNITS/"
+cp "$PWD/systemd/inbox-notifier.service" "$UNITS/"
+cp "$PWD/systemd/inbox-mail.service" "$UNITS/"
+cp "$PWD/systemd/inbox-whatsapp.service" "$UNITS/"
+cp "$PWD/systemd/inbox-wa-update.service" "$PWD/systemd/inbox-wa-update.timer" "$UNITS/"
+cp "$PWD/systemd/inbox-cleanup.service" "$PWD/systemd/inbox-cleanup.timer" "$UNITS/"
+
+# WhatsApp: зависимости моста и PATH с node для systemd (node из nvm он сам не видит)
+NODE="$(command -v node || true)"
+if [ -n "$NODE" ]; then
+  (cd wa && npm ci --no-audit --no-fund --silent)
+  for u in inbox-whatsapp.service inbox-wa-update.service; do
+    mkdir -p "$UNITS/$u.d"
+    printf '[Service]\nEnvironment=PATH=%s:/usr/local/bin:/usr/bin:/bin\n' "$(dirname "$NODE")" > "$UNITS/$u.d/node.conf"
+  done
+else
+  echo "ВНИМАНИЕ: node не найден — WhatsApp-сборщик не заработает (нужен Node.js 20+)."
+fi
+
 systemctl --user daemon-reload
-systemctl --user enable --now inbox-collector.service inbox-notifier.service inbox-mail.service inbox-cleanup.timer
+systemctl --user enable --now inbox-collector.service inbox-notifier.service inbox-mail.service inbox-cleanup.timer inbox-wa-update.timer
 systemctl --user restart inbox-collector.service inbox-notifier.service inbox-mail.service
-systemctl --user --no-pager status inbox-collector.service inbox-notifier.service inbox-mail.service | grep -E '●|Active:' || true
-systemctl --user --no-pager list-timers inbox-cleanup.timer || true
+
+# WhatsApp не перезапускаем без нужды (каждый перезапуск — новое подключение устройства)
+# и не запускаем, пока не выполнен вход по QR.
+systemctl --user enable inbox-whatsapp.service
+if [ -f secrets/whatsapp/creds.json ]; then
+  systemctl --user start inbox-whatsapp.service
+  echo "inbox-whatsapp: запущен (если уже работал — не трогали; после обновления кода: systemctl --user restart inbox-whatsapp)"
+else
+  echo "inbox-whatsapp: вход не выполнен. Сначала: node wa/bridge.mjs --login, затем systemctl --user start inbox-whatsapp"
+fi
+
+systemctl --user --no-pager status inbox-collector.service inbox-notifier.service inbox-mail.service inbox-whatsapp.service | grep -E '●|Active:' || true
+systemctl --user --no-pager list-timers inbox-cleanup.timer inbox-wa-update.timer || true
 if [ "$(loginctl show-user "$USER" -p Linger --value)" != "yes" ]; then
   echo
   echo "ВНИМАНИЕ: lingering выключен — сервисы остановятся, когда вы выйдете из системы."

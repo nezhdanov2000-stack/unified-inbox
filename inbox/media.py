@@ -1,4 +1,4 @@
-"""Скачивание медиа из Telegram, расшифровка голосовых и видео, кадры через ffmpeg."""
+"""Медиа: скачивание из Telegram; расшифровка голосовых и видео, кадры через ffmpeg (общие для всех)."""
 import asyncio
 import logging
 import subprocess
@@ -159,6 +159,17 @@ async def process(client, msg) -> dict:
     path = Path(path)
     res["media_path"] = str(path.relative_to(config.ROOT)) if path.is_relative_to(config.ROOT) else str(path)
 
+    res.update(await postprocess(kind, path))
+    return res
+
+
+async def postprocess(kind: str, path: Path) -> dict:
+    """Готовит скачанный файл для Claude: голос -> текст, видео -> текст + кадры.
+
+    Общая часть для всех мессенджеров. Возвращает только изменённые поля
+    (media_text, frames); для фото и документов — пустой dict.
+    """
+    res: dict = {}
     try:
         if kind == "voice":
             res["media_text"] = await asyncio.to_thread(transcribe, path)

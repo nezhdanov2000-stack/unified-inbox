@@ -51,6 +51,11 @@ KEEP_DAYS = int(_get("KEEP_DAYS", "7"))
 # По умолчанию нет: важность 1, только в дневную сводку.
 MAIL_EVALUATE_PROMO = (_get("MAIL_EVALUATE_PROMO", "false") or "").lower() in ("1", "true", "yes", "да")
 
+# WhatsApp (Baileys, мост на Node.js в wa/)
+WA_SESSION_DIR = _path("WA_SESSION_DIR", "secrets/whatsapp")
+NODE_BIN = _get("NODE_BIN", "node")
+WA_MAX_RECONNECTS = int(_get("WA_MAX_RECONNECTS", "6"))
+
 # Медиа
 WHISPER_MODEL = _get("WHISPER_MODEL", "small")
 MAX_DOWNLOAD_MB = float(_get("MAX_DOWNLOAD_MB", "50"))

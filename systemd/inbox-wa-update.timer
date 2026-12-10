@@ -1,0 +1,9 @@
+[Unit]
+Description=Unified inbox: weekly Baileys version check
+
+[Timer]
+OnCalendar=Mon 10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

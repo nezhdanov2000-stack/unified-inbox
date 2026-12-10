@@ -104,6 +104,8 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
     lines = [f"Текущее время: {now:%Y-%m-%d %H:%M %A} ({now.tzname()})"]
     if source == "telegram":
         lines.append(f"Источник: Telegram, личный чат. Отправитель: {sender}")
+    elif source == "whatsapp":
+        lines.append(f"Источник: WhatsApp, личный чат. Отправитель: {sender}")
     else:
         lines.append(f"Источник: электронная почта, ящик «{source}». Отправитель: {sender}")
         kind = first.get("kind")
@@ -122,8 +124,8 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
         t = datetime.fromtimestamp(m["ts"]).strftime("%H:%M")
         parts = []
         if m.get("text"):
-            t = m["text"]
-            parts.append(t if len(t) <= 6000 else t[:6000] + " …[обрезано]")
+            body = m["text"]
+            parts.append(body if len(body) <= 6000 else body[:6000] + " …[обрезано]")
         kind = m.get("media_kind")
         if kind in ("voice",):
             parts.append(f"[голосовое, расшифровка]: {m.get('media_text') or '(пусто)'}")
