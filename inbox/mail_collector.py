@@ -11,6 +11,8 @@
   claude -p → уведомление.
 - Ответы, подтверждённые Глебом (очередь outbox), уходят через SMTP того ящика,
   куда пришло письмо (mail_send.py).
+- Команды почты из листа «Исходящие» («в корзину», «прочитано», «переместить»,
+  «в архив») — только со статусом «подтверждено», поиск — после второго (mail_commands.py).
 
 Запуск: .venv/bin/python -m inbox.mail_collector [--check]
 """
@@ -32,7 +34,7 @@ from imapclient.imapclient import SENT as SENT_FOLDER
 from imapclient import IMAPClient, SocketTimeout
 from imapclient.exceptions import IMAPClientError, LoginError
 
-from . import config, db, mail_migrations, mail_send, otp, outbox
+from . import config, db, mail_commands, mail_migrations, mail_send, otp, outbox
 from .mail_accounts import Account, load_accounts
 from .mail_parse import IMG_EXT, ParsedMail, parse
 from .pipeline import Incoming, Pipeline
@@ -346,6 +348,7 @@ def main():
             return await asyncio.to_thread(mail_send.send, by_name[o["source"]], target, o["text"])
 
         asyncio.create_task(outbox.Worker(pipe, set(by_name), send_reply).run())
+        asyncio.create_task(mail_commands.Commands(pipe, accounts).run())
         pipe.resume()
         await pipe.retry_loop()
 
