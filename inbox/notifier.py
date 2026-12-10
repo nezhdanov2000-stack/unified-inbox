@@ -148,7 +148,7 @@ class Bot:
             return False
         db.kv_set(self.conn, "digest_last_date", datetime.now().strftime("%Y-%m-%d"))
         if self.panel.st["view"] not in ("reply", "preview"):
-            self.panel.st.update(view="list", filter="all", page=0)
+            self.panel.go_home()
         self.panel.st["flash"] = [self.digest_text()]
         log.info("Вечерняя сводка в панели")
         return True
@@ -257,7 +257,8 @@ class Bot:
         p = self.panel
         if text.startswith(("/start", "/panel")):
             async with p.lock:
-                p.st.update(view="list", flash=[])
+                p.go_home()
+                p.st["flash"] = []
                 await p.repost(sound=False)
         elif text.startswith("/digest"):
             async with p.lock:

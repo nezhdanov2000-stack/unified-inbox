@@ -1,22 +1,25 @@
-"""Панель бота: одно сообщение со списком неотвеченного вместо стопки уведомлений.
+"""Панель бота: одно сообщение вместо стопки уведомлений (HTML-разметка Telegram).
 
-Вид «список»: итог («🔴 2 важных · 🟡 5 · ⚪ 8»), строки по группам важности
-(иконка источника, имя, тема в 4–6 слов, сколько ждёт), под ними кнопки по номеру строки:
-👁 прочитал, ✍️ ответить, 📝 черновик, 🔎 подробнее. Внизу фильтры, страницы,
-«🔄 Обновить», «✅ Прочитал всё неважное».
-Остальные виды в том же сообщении: «подробнее», ввод ответа, предпросмотр.
+Виды (всё в одном сообщении, переходы — правкой):
+- «главная»: сколько ждёт ответа в каждом источнике (Telegram, WhatsApp, LINE,
+  каждый почтовый ящик), кнопки ящиков, «🔴 Всё важное», «🗂 По темам»;
+- «список» ящика или темы: текстом, по группам важности (кто, сколько ждёт, тема),
+  под ним компактные кнопки «1 · Аня», чтобы открыть сообщение;
+- «карточка»: от кого, когда, суть, текст, черновик; ✍️ ответить, 📝 черновиком,
+  👁 прочитано, ⬅️ назад;
+- ввод ответа и предпросмотр «Отправить / Переписать / Не отправлять».
 
 Звук: новое входящее или повтор важного — старая панель удаляется и присылается новая
 (для важности 1–2 без звука). Нажатия кнопок и текст от Глеба — только правка панели.
 """
 import asyncio
+import html
 import json
 import logging
 import re
 from datetime import datetime
 
 from . import db
-from .evaluator import CATEGORIES  # noqa: F401  — для справки: учёба / работа / ученики / личное / прочее
 from .pipeline import lesson_str
 
 log = logging.getLogger("notifier.panel")
@@ -24,15 +27,19 @@ log = logging.getLogger("notifier.panel")
 PAGE = 8
 MAX_LEN = 4000
 OPEN_STATES = ("pending", "active", "digest")
-FILTERS = [("all", "Все"), ("imp", "Важные"), ("study", "Учёба"), ("work", "Работа"), ("pupils", "Ученики")]
-FILTER_CAT = {"study": "учёба", "work": "работа", "pupils": "ученики"}
+FILTERS = [("imp", "🔴 Всё важное"), ("pupils", "👩‍🎓 Ученики"), ("study", "🎓 Учёба"),
+           ("work", "💼 Работа"), ("personal", "🏠 Личное"), ("other", "📦 Прочее")]
+FILTER_CAT = {"pupils": "ученики", "study": "учёба", "work": "работа", "personal": "личное", "other": "прочее"}
 GROUPS = [("🔴", "Важные"), ("🟡", "Средние"), ("⚪", "Неважные")]  # 4–5, 3, 1–2
 SRC_ICON = {"telegram": "✈️", "whatsapp": "🟢", "line": "💚"}
-SRC_NAME = {"telegram": "Telegram", "whatsapp": "WhatsApp", "line": "LINE"}
-IMP_DOT = ("🔴", "🟡", "⚪")
-IMP_LABEL = ("🔴 Важное", "🟡 Среднее", "⚪ Неважное")
+SRC_NAME = {"telegram": "Telegram", "whatsapp": "WhatsApp", "line": "LINE", "mailru": "Mail.ru", "icloud": "iCloud"}
+SRC_ORDER = {"telegram": 0, "whatsapp": 1, "line": 2}
+IMP_LABEL = ("🔴 <b>Важное</b>", "🟡 <b>Среднее</b>", "⚪ <b>Неважное</b>")
 GROUP_WORDS = (("важное", "важных", "важных"), ("среднее", "средних", "средних"),
                ("неважное", "неважных", "неважных"))
+REFRESH_EVERY = 10 * 60  # «сколько ждёт» устаревает — тихо обновлять
+
+e = html.escape
 
 
 def plural(n: int, one: str, few: str, many: str) -> str:
@@ -41,11 +48,19 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
         return few
     return many
-REFRESH_EVERY = 10 * 60  # «сколько ждёт» устаревает — тихо обновлять
 
 
 def src_icon(source: str) -> str:
     return SRC_ICON.get(source, "✉️")
+
+
+def src_name(source: str) -> str:
+    """gmail-main → «Gmail main», mailru → «Mail.ru»."""
+    if source in SRC_NAME:
+        return SRC_NAME[source]
+    if source.startswith("gmail-"):
+        return "Gmail " + source[6:]
+    return source
 
 
 def group_of(imp: int) -> int:
@@ -72,6 +87,14 @@ def age(ts: int) -> str:
     return f"{d // 86400} дн"
 
 
+def counts_line(items) -> str:
+    cnt = [0, 0, 0]
+    for i in items:
+        cnt[group_of(i.imp)] += 1
+    return " · ".join(f"{icon} {n} {plural(n, *GROUP_WORDS[g])}"
+                      for g, (icon, n) in enumerate(zip(("🔴", "🟡", "⚪"), cnt)) if n)
+
+
 def _btn(text, data):
     return {"text": text, "callback_data": data}
 
@@ -83,6 +106,7 @@ class Item:
         self.state = n["state"]
         self.msgs = msgs
         self.last = msgs[-1]
+        self.src = self.last["source"]
         self.first_ts = msgs[0]["ts"]
         last = self.last
         cat = last.get("category")
@@ -96,13 +120,13 @@ class Item:
         self.topic = topic
         self.name = short_name(last.get("sender") or "?")
 
-    def button(self) -> str:
-        """Подпись кнопки в списке: цвет важности, источник, кто, давно ли, о чём."""
+    @property
+    def short(self) -> str:
+        """Имя для маленькой кнопки: «Аня», «Kosin», «K PLUS»."""
         name = self.name.split(" (")[0]
-        if len(name) > 14:
+        if len(name) > 12:
             name = name.split()[0]
-        name = name if len(name) <= 16 else name[:15] + "…"
-        return f"{IMP_DOT[group_of(self.imp)]}{src_icon(self.last['source'])} {name} · {age(self.first_ts)} · {self.topic}"
+        return name if len(name) <= 12 else name[:11] + "…"
 
 
 class Panel:
@@ -112,14 +136,19 @@ class Panel:
         self.replies = bot.replies
         self.lock = asyncio.Lock()
         st = db.loads(db.kv_get(self.conn, "panel"), {}) or {}
-        self.st = {"msg_id": None, "view": "list", "filter": "all", "page": 0, "item": None, "oid": None,
+        self.st = {"msg_id": None, "view": "home", "scope": None, "page": 0, "item": None, "oid": None,
                    "flash": [], "retry": None, "can_send": False, "rendered_at": 0, **st}
+        if self.st["view"] == "list" and not self.st.get("scope"):
+            self.st["view"] = "home"  # состояние от прошлой версии панели
 
     def save(self) -> None:
         db.kv_set(self.conn, "panel", json.dumps(self.st, ensure_ascii=False))
 
     def flash(self, line: str) -> None:
         self.st["flash"] = (self.st.get("flash") or [])[-3:] + [line]
+
+    def go_home(self) -> None:
+        self.st.update(view="home", scope=None, page=0, item=None)
 
     # ---------- данные ----------
     def items(self) -> list[Item]:
@@ -138,121 +167,163 @@ class Panel:
         out.sort(key=lambda it: (group_of(it.imp), -it.imp, it.first_ts))
         return out
 
-    def filtered(self, items: list[Item]) -> list[Item]:
-        return self.filtered_by(items, self.st["filter"])
-
     @staticmethod
-    def filtered_by(items: list[Item], f: str) -> list[Item]:
-        if f == "imp":
+    def in_scope(items: list[Item], scope: str | None) -> list[Item]:
+        if not scope:
+            return items
+        kind, _, val = scope.partition(":")
+        if kind == "src":
+            return [i for i in items if i.src == val]
+        if val == "imp":
             return [i for i in items if i.imp >= 4]
-        if f in FILTER_CAT:
-            return [i for i in items if i.category == FILTER_CAT[f]]
-        return items
+        if val == "other":
+            return [i for i in items if i.category in (None, "прочее")]
+        return [i for i in items if i.category == FILTER_CAT.get(val)]
+
+    def scope_title(self, scope: str) -> str:
+        kind, _, val = scope.partition(":")
+        if kind == "src":
+            return f"{src_icon(val)} <b>{e(src_name(val))}</b>"
+        return f"<b>{e(dict(FILTERS).get(val, val))}</b>"
 
     def alerts(self):
         return self.conn.execute("SELECT * FROM alerts WHERE dismissed=0 ORDER BY id").fetchall()
 
-    def header(self, items: list[Item]) -> str:
-        cnt = [0, 0, 0]
+    def sources(self, items: list[Item]) -> list[tuple[str, list[Item]]]:
+        by: dict[str, list[Item]] = {}
         for i in items:
-            cnt[group_of(i.imp)] += 1
-        if not items:
-            h = "📥 Всё разобрано ✨"
-        else:
-            parts = [f"{icon} {n} {plural(n, *GROUP_WORDS[g])}" for g, (icon, n) in
-                     enumerate(zip(("🔴", "🟡", "⚪"), cnt)) if n]
-            h = "📥 Ждут: " + " · ".join(parts)
-        waiting = self.conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
-        if waiting:
-            h += f"\n⏳ Ещё оцениваются: {waiting}"
-        return h
+            by.setdefault(i.src, []).append(i)
+        return sorted(by.items(), key=lambda kv: (SRC_ORDER.get(kv[0], 3),
+                                                  -sum(1 for i in kv[1] if i.imp >= 4), kv[0]))
 
     # ---------- отрисовка ----------
     def render(self) -> tuple[str, dict]:
         items = self.items()
         view = self.st["view"]
         if view == "detail" and not any(i.nid == self.st["item"] for i in items):
-            view = self.st["view"] = "list"
+            view = self.st["view"] = "list" if self.st.get("scope") else "home"
+        if view == "list" and not self.in_scope(items, self.st.get("scope")):
+            self.go_home()
+            view = "home"
         if view in ("reply", "preview"):
             o = self.replies.row(self.st.get("oid"))
             if not o or o["status"] != "draft":
-                view = self.st["view"] = "list"
-        top = [f"⚠️ {a['text'].lstrip('⚠️ ')}" for a in self.alerts()] + list(self.st.get("flash") or [])
+                view = self.st["view"] = "list" if self.st.get("scope") else "home"
+        top = [f"⚠️ <b>{e(a['text'].lstrip('⚠️ '))}</b>" for a in self.alerts()]
+        top += [e(f) for f in (self.st.get("flash") or [])]
         if view == "detail":
             text, kb = self._detail(next(i for i in items if i.nid == self.st["item"]))
         elif view == "reply":
             text, kb = self._reply_prompt()
         elif view == "preview":
             text, kb = self._preview()
-        elif view == "filters":
-            text, kb = self._filters(items)
-        else:
+        elif view == "topics":
+            text, kb = self._topics(items)
+        elif view == "list":
             text, kb = self._list(items)
-        if view == "list":  # в карточке и ответе итог только мешает
-            text = self.header(items) + ("\n\n" + text if text else "")
+        else:
+            text, kb = self._home(items)
         if self.alerts():
             kb.append([_btn("✓ Понял, убрать предупреждение", "p:x")])
         full = ("\n".join(top) + "\n\n" if top else "") + text
-        if len(full) > MAX_LEN:
-            full = full[:MAX_LEN - 1] + "…"
+        if len(full) > MAX_LEN:  # не должно случаться: тексты режутся заранее
+            full = e(re.sub(r"<[^>]+>", "", html.unescape(full))[:MAX_LEN - 1]) + "…"
         return full, {"inline_keyboard": kb}
 
+    def _waiting_line(self) -> str:
+        n = self.conn.execute("SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
+        return f"\n⏳ <i>Ещё оцениваются: {n}</i>" if n else ""
+
+    def _home(self, items: list[Item]) -> tuple[str, list]:
+        if not items:
+            return "📥 <b>Входящие</b>\n\nВсё разобрано ✨ Новое появится здесь." + self._waiting_line(), \
+                [[_btn("🔄 Обновить", "p:u")]]
+        lines = [f"📥 <b>Ждут ответа: {len(items)}</b>", counts_line(items), ""]
+        kb, row = [], []
+        for src, its in self.sources(items):
+            imp = sum(1 for i in its if i.imp >= 4)
+            mark = f"  🔴 {imp}" if imp else ""
+            lines.append(f"{src_icon(src)} <b>{e(src_name(src))}</b> — {len(its)}{mark}")
+            row.append(_btn(f"{src_icon(src)} {src_name(src)} · {len(its)}", f"p:s:{src}"))
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        lines.append("\nВыберите, что открыть 👇" + self._waiting_line())
+        imp = sum(1 for i in items if i.imp >= 4)
+        extra = []
+        if imp:
+            extra.append(_btn(f"🔴 Всё важное · {imp}", "p:f:imp"))
+        extra.append(_btn("🗂 По темам", "p:t"))
+        kb.append(extra)
+        low = sum(1 for i in items if i.imp <= 2)
+        if low:
+            kb.append([_btn(f"⚪ Прочитать всё неважное ({low})", "p:ra")])
+        kb.append([_btn("🔄 Обновить", "p:u")])
+        return "\n".join(lines), kb
+
+    def _topics(self, items: list[Item]) -> tuple[str, list]:
+        kb = []
+        for k, title in FILTERS[1:]:
+            n = len(self.in_scope(items, f"f:{k}"))
+            kb.append([_btn(f"{title} · {n}", f"p:f:{k}" if n else "p:noop")])
+        kb.append([_btn("⬅️ На главную", "p:h")])
+        return "🗂 <b>По темам</b>\n\nТемы определяет Claude при оценке сообщения.", kb
+
     def _list(self, items: list[Item]) -> tuple[str, list]:
-        shown = self.filtered(items)
+        scope = self.st["scope"]
+        shown = self.in_scope(items, scope)
         pages = max(1, (len(shown) + PAGE - 1) // PAGE)
         page = self.st["page"] = min(max(0, self.st["page"]), pages - 1)
-        f = self.st["filter"]
-        lines = []
+        lines = [f"{self.scope_title(scope)} · ждут {len(shown)}"]
+        if scope.startswith("src:") and (acc := self.replies.mail.get(scope[4:])):
+            lines.append(f"<i>{e(acc.user)}</i>")
         kb = []
         retry = self.st.get("retry")
         if retry and (o := self.replies.row(retry)) and o["status"] == "error":
             kb.append([_btn("🔁 Отправить неудавшийся ответ ещё раз", f"p:or:{retry}")])
-        if f != "all":
-            lines.append(f"Показаны: {dict(FILTERS)[f]} ({len(shown)})")
-        if shown:
-            lines.append("Нажмите на сообщение, чтобы открыть его и ответить.")
-        elif items:
-            lines.append("В этом разделе пусто.")
-        for it in shown[page * PAGE:(page + 1) * PAGE]:
-            kb.append([_btn(it.button(), f"p:i:{it.nid}")])
+        cross = not scope.startswith("src:")
+        cur_group, nums = None, []
+        for num, it in enumerate(shown[page * PAGE:(page + 1) * PAGE], start=page * PAGE + 1):
+            g = group_of(it.imp)
+            if g != cur_group:
+                icon, title = GROUPS[g]
+                lines.append(f"\n{icon} <b>{title}</b>")
+                cur_group = g
+            src = f"{src_icon(it.src)} " if cross else ""
+            lines.append(f"<b>{num}. {src}{e(it.name)}</b> · <i>{age(it.first_ts)}</i>\n      {e(it.topic)}")
+            nums.append(_btn(f"{num} · {it.short}", f"p:i:{it.nid}"))
+        lines.append("\nНажмите номер, чтобы открыть 👇")
         if pages > 1:
-            lines.append(f"Страница {page + 1} из {pages}")
-            kb.append([_btn("◀️ Назад" if page > 0 else " ", f"p:pg:{page - 1}" if page > 0 else "p:noop"),
-                       _btn("Дальше ▶️" if page < pages - 1 else " ",
+            lines[-1] += f"  <i>(стр. {page + 1} из {pages})</i>"
+        kb += [nums[i:i + 3] for i in range(0, len(nums), 3)]
+        if pages > 1:
+            kb.append([_btn("◀️ Назад" if page > 0 else "·", f"p:pg:{page - 1}" if page > 0 else "p:noop"),
+                       _btn("Дальше ▶️" if page < pages - 1 else "·",
                             f"p:pg:{page + 1}" if page < pages - 1 else "p:noop")])
-        bottom = [_btn(f"🔽 Показать: {dict(FILTERS)[f]}", "p:fm"), _btn("🔄 Обновить", "p:u")]
-        kb.append(bottom)
-        if any(i.imp <= 2 for i in shown):
-            kb.append([_btn("⚪ Неважное — пометить прочитанным", "p:ra")])
+        low = sum(1 for i in shown if i.imp <= 2)
+        if low:
+            kb.append([_btn(f"⚪ Прочитать здесь неважное ({low})", "p:ra")])
+        kb.append([_btn("⬅️ На главную", "p:h"), _btn("🔄 Обновить", "p:u")])
         return "\n".join(lines), kb
-
-    def _filters(self, items: list[Item]) -> tuple[str, list]:
-        kb = []
-        for k, title in FILTERS:
-            n = len(self.filtered_by(items, k))
-            mark = "✓ " if k == self.st["filter"] else ""
-            kb.append([_btn(f"{mark}{title} ({n})", f"p:f:{k}")])
-        kb.append([_btn("⬅️ К списку", "p:b")])
-        return "Что показывать?", kb
 
     def _detail(self, it: Item) -> tuple[str, list]:
         last = it.last
         meta = db.loads(last.get("meta"), {}) or {}
         when = datetime.fromtimestamp(last["ts"])
         day = "сегодня" if when.date() == datetime.now().date() else when.strftime("%d.%m")
-        src = SRC_NAME.get(last["source"], f"почта · {last['source']}")
-        lines = [f"{IMP_LABEL[group_of(it.imp)]} · {src_icon(last['source'])} {src}"
-                 + (f" · {it.category}" if it.category and it.category != "прочее" else ""),
-                 f"От: {last['sender']}",
-                 f"Пришло: {day} в {when:%H:%M} ({age(it.first_ts)} назад)"]
+        cat = f" · <i>{e(it.category)}</i>" if it.category and it.category != "прочее" else ""
+        lines = [f"{IMP_LABEL[group_of(it.imp)]} · {src_icon(it.src)} {e(src_name(it.src))}{cat}", "",
+                 f"👤 <b>{e(last['sender'])}</b>",
+                 f"🕐 {day} в {when:%H:%M} · ждёт {age(it.first_ts)}"]
         if meta.get("subject"):
-            lines.append(f"Тема письма: {meta['subject']}")
+            lines.append(f"📨 <b>Тема письма:</b> {e(meta['subject'])}")
         first_text = (it.msgs[0]["text"] or "").strip()
         if last.get("summary") and last["summary"].strip() not in first_text:
-            lines += ["", f"💡 {last['summary']}"]
+            lines += ["", f"💡 <i>{e(last['summary'])}</i>"]
         if last.get("lesson"):
-            lines.append(f"📅 Занятие: {lesson_str(last['lesson'])}")
+            lines.append(f"📅 <b>Занятие:</b> {e(lesson_str(last['lesson']))}")
         body = []
         for m in it.msgs:
             t = (m["text"] or "").strip()
@@ -261,44 +332,50 @@ class Panel:
             if meta.get("subject") and t.startswith(f"Тема: {meta['subject']}"):
                 t = t[len(f"Тема: {meta['subject']}"):].strip()
             body.append(t if len(it.msgs) == 1 else f"[{datetime.fromtimestamp(m['ts']):%H:%M}] {t}")
-        draft = last.get("draft")
-        tail = [f"\n📝 Черновик ответа:\n{draft}"] if draft else []
-        room = MAX_LEN - 500 - sum(len(x) + 1 for x in lines + tail)
-        text = "\n".join(body).strip()
-        if len(text) > room:
-            text = text[:max(200, room)] + "\n…(дальше обрезано)"
-        lines += ["", "💬 Сообщение:", text or "(без текста)"] + tail
+        draft = (last.get("draft") or "").strip()
+        draft_part = f"\n\n📝 <b>Черновик ответа:</b>\n<blockquote>{e(draft[:1200])}</blockquote>" if draft else ""
+        head = "\n".join(lines)
+        room = MAX_LEN - 300 - len(head) - len(draft_part)
+        text = "\n".join(body).strip() or "(без текста)"
+        if len(e(text)) > room:
+            text = text[:max(200, room * 2 // 3)] + "\n…(дальше обрезано)"
+        quote = "blockquote expandable" if len(text) > 600 else "blockquote"
+        full = f"{head}\n\n💬 <b>Сообщение:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
         kb = []
         if self.replies.replyable(it.nid):
             row = [_btn("✍️ Ответить", f"p:a:{it.nid}")]
             if draft:
                 row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}"))
             kb.append(row)
-        kb.append([_btn("👁 Прочитано, убрать из списка", f"p:r:{it.nid}")])
-        kb.append([_btn("⬅️ К списку", "p:b")])
-        return "\n".join(lines), kb
+        kb.append([_btn("👁 Прочитано, убрать", f"p:r:{it.nid}")])
+        kb.append([_btn("⬅️ К списку" if self.st.get("scope") else "⬅️ На главную", "p:b")])
+        return full, kb
 
     def _reply_prompt(self) -> tuple[str, list]:
         o = self.replies.row(self.st["oid"])
         t = self.conn.execute("SELECT * FROM messages WHERE id=?", (o["target_id"],)).fetchone()
-        where = "в Telegram" if o["source"] == "telegram" else f"письмом с ящика {o['source']}"
-        lines = [f"✍️ Отвечаем: {short_name(t['sender']) if t else o['target_id']} ({where})"]
+        where = "в Telegram" if o["source"] == "telegram" else f"письмом с ящика {src_name(o['source'])}"
+        lines = [f"✍️ <b>Отвечаем: {e(short_name(t['sender']) if t else o['target_id'])}</b>", f"<i>{e(where)}</i>"]
         if t and (t["topic"] or t["summary"]):
-            lines.append(f"На сообщение: {t['topic'] or t['summary']}")
+            lines.append(f"На сообщение: {e(t['topic'] or t['summary'])}")
         if o["text"]:
-            lines.append(f"\nСейчас написано:\n{o['text'][:1500]}")
-        lines += ["", "Напишите ответ обычным сообщением прямо сюда, в этот чат.",
-                  "Перед отправкой я покажу, как он будет выглядеть — без вашего «Отправить» ничего не уйдёт."]
+            lines.append(f"\nСейчас написано:\n<blockquote>{e(o['text'][:1500])}</blockquote>")
+        lines += ["", "Напишите ответ <b>обычным сообщением</b> прямо сюда, в этот чат.",
+                  "Перед отправкой я покажу, как он будет выглядеть. Без вашего «Отправить» ничего не уйдёт."]
         return "\n".join(lines), [[_btn("📝 Взять черновик", f"p:od:{o['id']}")],
                                   [_btn("⬅️ Не отвечать", f"p:oc:{o['id']}")]]
 
     def _preview(self) -> tuple[str, list]:
         o = self.replies.row(self.st["oid"])
+        head, _, body = (o["preview"] or "").partition("───────────\n")
+        head_lines = [l for l in head.strip().splitlines() if not l.startswith("👁 Предпросмотр")]
+        text = "👀 <b>Так уйдёт ответ, проверьте:</b>\n\n" + "\n".join(e(l) for l in head_lines) \
+            + f"\n\n<blockquote>{e(body)}</blockquote>"
         kb = []
         if self.st.get("can_send"):
             kb.append([_btn("✅ Отправить", f"p:os:{o['id']}")])
         kb.append([_btn("✏️ Переписать", f"p:oe:{o['id']}"), _btn("✖️ Не отправлять", f"p:oc:{o['id']}")])
-        return (o["preview"] or "").replace("👁 Предпросмотр ответа", "👀 Так уйдёт ответ — проверьте:", 1), kb
+        return text, kb
 
     # ---------- Bot API ----------
     async def show(self) -> None:
@@ -308,16 +385,16 @@ class Panel:
         if mid:
             try:
                 await self.bot.call("editMessageText", chat_id=self.bot.owner, message_id=mid, text=text,
-                                    reply_markup=kb, disable_web_page_preview=True)
+                                    reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
                 self.st["rendered_at"] = db.now()
                 self.save()
                 return
-            except RuntimeError as e:
-                if "not modified" in str(e):
+            except RuntimeError as err:
+                if "not modified" in str(err):
                     self.st["rendered_at"] = db.now()
                     self.save()
                     return
-                log.warning("Панель не отредактировалась (%s), присылаю заново", e)
+                log.warning("Панель не отредактировалась (%s), присылаю заново", err)
         await self._post(text, kb, sound=False)
 
     async def repost(self, sound: bool) -> None:
@@ -328,7 +405,7 @@ class Panel:
     async def _post(self, text: str, kb: dict, sound: bool) -> None:
         old = self.st.get("msg_id")
         res = await self.bot.call("sendMessage", chat_id=self.bot.owner, text=text, reply_markup=kb,
-                                  disable_web_page_preview=True, disable_notification=not sound)
+                                  parse_mode="HTML", disable_web_page_preview=True, disable_notification=not sound)
         self.st["msg_id"] = res["message_id"]
         self.st["rendered_at"] = db.now()
         self.save()
@@ -352,9 +429,10 @@ class Panel:
 
     # ---------- нажатия ----------
     async def on_callback(self, data: str, cq: dict) -> None:
-        parts = data.split(":")
+        parts = data.split(":", 2)
         act = parts[1] if len(parts) > 1 else ""
-        arg = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
+        sarg = parts[2] if len(parts) > 2 else ""
+        arg = int(sarg) if sarg.lstrip("-").isdigit() else None
         toast = ""
         async with self.lock:
             if act == "noop":
@@ -368,23 +446,31 @@ class Panel:
                 toast = "Убрано из списка" if n else "Уже прочитано"
                 if n and it:
                     self.flash(f"👁 Прочитано: {it.name}")
-                st["view"] = "list"
+                st["view"] = "list" if st.get("scope") else "home"
             elif act == "ra":
-                ids = [i.nid for i in self.items() if i.imp <= 2]
+                scope = st.get("scope") if st["view"] == "list" else None
+                ids = [i.nid for i in self.in_scope(self.items(), scope) if i.imp <= 2]
                 n = await self.bot.ack(ids)
                 self.flash(f"⚪ Неважное помечено прочитанным: {n}")
+            elif act == "h":
+                self.go_home()
+            elif act == "s" and sarg:
+                st.update(view="list", scope=f"src:{sarg}", page=0)
+            elif act == "f" and sarg in dict(FILTERS):
+                st.update(view="list", scope=f"f:{sarg}", page=0)
+            elif act == "t":
+                st["view"] = "topics"
             elif act == "i" and arg:
                 st.update(view="detail", item=arg)
             elif act == "b":
-                st["view"] = "list"
-            elif act == "fm":
-                st["view"] = "filters"
-            elif act == "f" and len(parts) > 2 and parts[2] in dict(FILTERS):
-                st.update(filter=parts[2], page=0, view="list")
+                if st["view"] == "detail" and st.get("scope"):
+                    st["view"] = "list"
+                else:
+                    self.go_home()
             elif act == "pg" and arg is not None:
                 st.update(page=arg, view="list")
             elif act == "u":
-                st["view"] = "list" if st["view"] not in ("reply", "preview") else st["view"]
+                pass
             elif act == "x":
                 self.conn.execute("UPDATE alerts SET dismissed=1 WHERE dismissed=0")
             elif act in ("a", "d") and arg:
@@ -395,11 +481,11 @@ class Panel:
                 if self.replies.confirm(arg):
                     o = self.replies.row(arg)
                     self.flash(f"⏳ Отправляю ответ: {short_name(self.replies.who(o['target_id']))}…")
-                    st.update(view="list", oid=None)
+                    st.update(view="list" if st.get("scope") else "home", oid=None)
                     toast = "Отправляю"
                 else:
                     toast = "Уже отправлено или отменено"
-                    st["view"] = "list"
+                    st["view"] = "list" if st.get("scope") else "home"
             elif act == "oe" and arg:
                 o = self.replies.row(arg)
                 if o and o["status"] == "draft":
@@ -407,7 +493,7 @@ class Panel:
             elif act == "oc" and arg:
                 if self.replies.cancel(arg):
                     self.flash("✖️ Ответ не отправлен")
-                st.update(view="list", oid=None)
+                st.update(view="detail" if st.get("item") else "home", oid=None)
             elif act == "or" and arg:
                 if self.replies.retry(arg):
                     st["retry"] = None
@@ -430,7 +516,7 @@ class Panel:
             return f"Нельзя ответить: {why}"
         self.replies.cancel_if_empty(self.st.get("oid"))
         oid = self.replies.new_draft(target)
-        self.st.update(view="reply", oid=oid)
+        self.st.update(view="reply", oid=oid, item=nid)
         if use_draft:
             return await self._use_draft(oid)
         return ""
@@ -438,7 +524,7 @@ class Panel:
     async def _use_draft(self, oid: int) -> str:
         o = self.replies.row(oid)
         if not o or o["status"] != "draft":
-            self.st["view"] = "list"
+            self.st["view"] = "list" if self.st.get("scope") else "home"
             return "Уже не актуально"
         draft = await self.replies.take_draft(oid)
         if not draft:
@@ -461,5 +547,5 @@ class Panel:
                 self.replies.set_text(o["id"], text)
                 await self._to_preview(o["id"])
             else:
-                self.flash("💡 Чтобы ответить, откройте сообщение в списке и нажмите «✍️ Ответить».")
+                self.flash("💡 Чтобы ответить, откройте сообщение и нажмите «✍️ Ответить».")
             await self.show()
