@@ -117,6 +117,14 @@ class PendingLogicTest(unittest.TestCase):
         self.assertNotIn("attendees", other)
         self.assertNotIn("attendees", lesson)
 
+    def test_clean_topic(self):
+        cases = {"созвон в субботу в 15:00": "созвон", "созвон по проекту в понедельник": "созвон по проекту",
+                 "встреча 14 декабря в 19:00 по МСК": "встреча", "обсудить договор завтра вечером": "обсудить договор",
+                 "занятие в четверг в 16": "занятие", "перенос урока на 14.12, 15:00–16:00": "перенос урока",
+                 "в 10 утра": "встреча", "": "встреча", "2 урока английского": "2 урока английского"}
+        for src, want in cases.items():
+            self.assertEqual(pending.clean_topic(src), want, src)
+
     def test_pick_lesson(self):
         items = [{"id": "a", "summary": "Ivan ⚽️", "colorId": "10", "start": {"dateTime": "2030-01-01T10:00:00+07:00"}},
                  {"id": "b", "summary": "Ivan ⚽️", "colorId": "10", "start": {"dateTime": "2030-01-01T18:00:00+07:00"}},
@@ -138,8 +146,8 @@ class PendingLogicTest(unittest.TestCase):
                 mock.patch.object(gcal, "get_busy", lambda s, e: []):
             pl = pending.plan(self._p())
             self.assertEqual((pl["op"], pl["title"], pl["lesson"]), ("create", "Тест 🎸", True))
-            pl = pending.plan(self._p(kind="personal"))
-            self.assertEqual(pl["title"], "Тест — занятие")
+            pl = pending.plan(self._p(kind="personal", topic="созвон в субботу в 15:00"))
+            self.assertEqual(pl["title"], "Тест — созвон")
             self.assertFalse(pl["lesson"])
             self.assertIn("error", pending.plan(self._p(student_id=None)))
         busy = [gcal.Busy(FUT, FUT + timedelta(hours=1), "Другой урок", event_id="x")]
