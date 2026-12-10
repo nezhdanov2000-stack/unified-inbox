@@ -21,12 +21,16 @@ import ssl
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
-from imapclient import IMAPClient
+import re
+from datetime import timedelta
+
+from imapclient.imapclient import SENT as SENT_FOLDER
+from imapclient import IMAPClient, SocketTimeout
 from imapclient.exceptions import IMAPClientError, LoginError
 
-from . import config, db
+from . import config, db, mail_migrations, otp
 from .mail_accounts import Account, load_accounts
 from .mail_parse import IMG_EXT, ParsedMail, parse
 from .pipeline import Incoming, Pipeline
@@ -37,6 +41,25 @@ IDLE_RESTART = 9 * 60          # переоткрывать IDLE до тайма
 FULL_FETCH_MAX = 15 * 1024 * 1024
 PARTIAL_BYTES = 1024 * 1024    # у огромных писем берём только первый мегабайт
 PROMO_QUERY = "category:promotions OR category:social"
+# Отдельный таймаут на установку TCP: у imap.mail.ru один из адресов в DNS не отвечает,
+# с общим таймаутом 60 с каждое подключение ждало минуту перед вторым адресом.
+TIMEOUT = SocketTimeout(connect=10, read=60)
+SENT_POLL = 5 * 60             # как часто смотреть «Отправленные» (ответы → «отвечено»)
+SENT_LOOKBACK_DAYS = 3         # при первом запуске: ответы за последние дни
+_MSGID = re.compile(r"<[^<>\s]+>")
+
+
+def _ts(idate) -> int:
+    """INTERNALDATE -> unix time. IMAPClient отдаёт местное время без пояса (normalise_times):
+    naive datetime — это местное время, а не UTC (раньше отсюда был сдвиг на +7 ч)."""
+    if isinstance(idate, datetime):
+        return int(idate.timestamp())
+    return int(time.time())
+
+
+def _otp_preset(subject: str) -> dict:
+    return {"importance": 2, "summary": f"Письмо с одноразовым кодом: {subject}"[:300],
+            "reason": "одноразовый код (скрыт), без оценки Claude"}
 
 
 def _promo_preset(pm: ParsedMail, category: str) -> dict:
@@ -50,6 +73,8 @@ class Mailbox(threading.Thread):
         self.acc, self.pipe, self.loop, self.stop = acc, pipe, loop, stop
         self.log = logging.getLogger(f"mail.{acc.name}")
         self.conn = None  # своя SQLite-сессия: соединения нельзя делить между потоками
+        self.sent_folder: str | None = None
+        self.next_sent = 0.0
 
     # ---------- состояние ----------
     def _kv(self, k, default=None):
@@ -82,7 +107,7 @@ class Mailbox(threading.Thread):
                 delay = min(delay * 2, 300)
 
     def connect(self) -> IMAPClient:
-        c = IMAPClient(self.acc.host, port=self.acc.port, ssl=True, timeout=60)
+        c = IMAPClient(self.acc.host, port=self.acc.port, ssl=True, timeout=TIMEOUT)
         c.login(self.acc.user, self.acc.password)
         return c
 
@@ -99,14 +124,20 @@ class Mailbox(threading.Thread):
                 self.log.info("Первый запуск: старые письма пропускаю, отсчёт с UID %d", uidnext - 1)
             if not c.has_capability("IDLE"):
                 raise IMAPClientError("сервер не поддерживает IDLE")
-            self.log.info("Подключён к %s/%s, жду писем (IDLE)", self.acc.host, self.acc.folder)
+            self.sent_folder = self.find_sent(c)
+            self.log.info("Подключён к %s/%s, жду писем (IDLE); ответы смотрю в %s", self.acc.host,
+                          self.acc.folder, self.sent_folder or "— (папка «Отправленные» не найдена)")
 
             while not self.stop.is_set():
+                if self.sent_folder and time.monotonic() >= self.next_sent:
+                    self.check_sent(c)
+                    self.next_sent = time.monotonic() + SENT_POLL
                 self.fetch_new(c, uidvalidity)
                 c.idle()
                 started = time.monotonic()
                 try:
-                    while not self.stop.is_set() and time.monotonic() - started < IDLE_RESTART:
+                    while (not self.stop.is_set() and time.monotonic() - started < IDLE_RESTART
+                           and not (self.sent_folder and time.monotonic() >= self.next_sent)):
                         resp = c.idle_check(timeout=30)
                         if any(len(r) > 1 and r[1] == b"EXISTS" for r in resp):
                             break
@@ -145,11 +176,7 @@ class Mailbox(threading.Thread):
         else:
             resp = c.fetch([uid], [f"BODY.PEEK[]<0.{PARTIAL_BYTES}>"])[uid]
             raw = next((v for k, v in resp.items() if k.startswith(b"BODY[]")), b"")
-        idate = m.get(b"INTERNALDATE")
-        if isinstance(idate, datetime):
-            ts = int((idate if idate.tzinfo else idate.replace(tzinfo=timezone.utc)).timestamp())
-        else:
-            ts = int(time.time())
+        ts = _ts(m.get(b"INTERNALDATE"))
 
         try:
             pm = parse(raw, collect_images=not is_promo)
@@ -160,6 +187,11 @@ class Mailbox(threading.Thread):
                             list_unsubscribe="", list_unsubscribe_post="", is_bulk=False, bulk_reason="")
 
         kind = "промо" if is_promo else ("рассылка" if pm.is_bulk else "письмо")
+        is_code = otp.is_otp(pm.subject, pm.body)
+        if is_code:
+            # код не должен попасть ни в таблицу, ни к Claude, ни в бот; картинки тоже не храним
+            pm.subject, pm.body, pm.images = otp.mask(pm.subject), otp.mask(pm.body), []
+            kind = "код"
         images = self.save_images(uid, ts, pm)
         notes = []
         if pm.attachments:
@@ -190,10 +222,61 @@ class Mailbox(threading.Thread):
                 "list_unsubscribe": pm.list_unsubscribe, "list_unsubscribe_post": pm.list_unsubscribe_post,
                 "bulk_reason": pm.bulk_reason,
             },
-            preset=_promo_preset(pm, "Промоакции/Соцсети") if is_promo and not config.MAIL_EVALUATE_PROMO else None,
+            preset=(_otp_preset(pm.subject) if is_code else
+                    _promo_preset(pm, "Промоакции/Соцсети") if is_promo and not config.MAIL_EVALUATE_PROMO else None),
         )
         fut = asyncio.run_coroutine_threadsafe(self.pipe.ingest(inc), self.loop)
         fut.result(timeout=180)
+
+    # ---------- «Отправленные»: ответы ----------
+    def find_sent(self, c: IMAPClient) -> str | None:
+        if self.acc.sent_folder:
+            return self.acc.sent_folder
+        try:
+            return c.find_special_folder(SENT_FOLDER)
+        except IMAPClientError as e:
+            self.log.warning("Не нашёл папку «Отправленные»: %s", e)
+            return None
+
+    def check_sent(self, c: IMAPClient) -> None:
+        """Новые письма в «Отправленных» → по In-Reply-To/References отметить «отвечено».
+
+        Папка открывается только для чтения, письма читаются через BODY.PEEK (только заголовки).
+        В конце снова выбирается основная папка.
+        """
+        try:
+            info = c.select_folder(self.sent_folder, readonly=True)
+            uidvalidity = str(info[b"UIDVALIDITY"])
+            last = int(self._kv("sent_last_uid", 0))
+            if uidvalidity != self._kv("sent_uidvalidity"):
+                # первый запуск: отсчёт с текущего конца папки + ответы за последние дни
+                uidnext = int(info.get(b"UIDNEXT", 0)) or (max(c.search(["ALL"]) or [0]) + 1)
+                last = uidnext - 1
+                since = (datetime.now() - timedelta(days=SENT_LOOKBACK_DAYS)).date()
+                uids = sorted(c.search(["SINCE", since]))
+                self._kv_set("sent_uidvalidity", uidvalidity)
+                self._kv_set("sent_last_uid", last)
+            else:
+                uids = sorted(u for u in c.search(["UID", f"{last + 1}:*"]) if u > last)
+            refs: set[str] = set()
+            for i in range(0, len(uids), 100):
+                chunk = uids[i:i + 100]
+                for data in c.fetch(chunk, ["BODY.PEEK[HEADER.FIELDS (IN-REPLY-TO REFERENCES)]"]).values():
+                    raw = next((v for k, v in data.items() if k.startswith(b"BODY[HEADER")), b"") or b""
+                    refs.update(_MSGID.findall(raw.decode("utf-8", "replace")))
+            if uids:
+                self._kv_set("sent_last_uid", max(uids[-1], last))
+        finally:
+            c.select_folder(self.acc.folder, readonly=True)
+        if not refs:
+            return
+        q = ",".join("?" * len(refs))
+        ids = [r[0] for r in self.conn.execute(
+            f"SELECT id FROM messages WHERE source=? AND json_extract(meta, '$.message_id') IN ({q})",
+            (self.acc.name, *refs))]
+        if ids:
+            fut = asyncio.run_coroutine_threadsafe(self.pipe.mark_answered(ids), self.loop)
+            fut.result(timeout=180)
 
     def save_images(self, uid: int, ts: int, pm: ParsedMail) -> list[str]:
         if not pm.images:
@@ -213,7 +296,7 @@ def check(accounts: list[Account]) -> int:
     ok = True
     for acc in accounts:
         try:
-            with IMAPClient(acc.host, port=acc.port, ssl=True, timeout=30) as c:
+            with IMAPClient(acc.host, port=acc.port, ssl=True, timeout=TIMEOUT) as c:
                 c.login(acc.user, acc.password)
                 info = c.select_folder(acc.folder, readonly=True)
                 print(f"{acc.name}: вход ок, {acc.folder}: {info[b'EXISTS']} писем, "
@@ -250,6 +333,7 @@ def main():
 
     async def run():
         await pipe._sheets()
+        await mail_migrations.run(pipe, {a.name for a in accounts})  # до ящиков: новые письма уже с верным временем
         workers = [Mailbox(a, pipe, loop, stop) for a in accounts]
         for w in workers:
             w.start()

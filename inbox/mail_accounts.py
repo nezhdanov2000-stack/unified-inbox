@@ -42,6 +42,7 @@ class Account:
     host: str
     port: int = 993
     folder: str = "INBOX"
+    sent_folder: str = ""   # пусто — найти по атрибуту SPECIAL-USE «Sent»
 
     @property
     def is_gmail(self) -> bool:
@@ -78,7 +79,8 @@ def load_accounts() -> tuple[list[Account], list[str]]:
             errors.append(f"{name}: не заданы {', '.join(missing)}")
             continue
         accounts.append(Account(name=name, user=user, password=password, host=host,
-                                port=int(_env(f"{p}_PORT", "993")), folder=_env(f"{p}_FOLDER", "INBOX")))
+                                port=int(_env(f"{p}_PORT", "993")), folder=_env(f"{p}_FOLDER", "INBOX"),
+                                sent_folder=_env(f"{p}_SENT_FOLDER")))
     return accounts, errors
 
 

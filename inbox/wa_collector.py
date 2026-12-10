@@ -105,7 +105,9 @@ class WhatsAppCollector:
             if fut and not fut.done():
                 fut.set_result(ev)
         elif t == "outgoing":
-            self.log_line(f"wa:{ev['jid']}", int(ev["ts"]), "me", ev.get("text") or "")
+            chat_key = f"wa:{ev['jid']}"
+            self.log_line(chat_key, int(ev["ts"]), "me", ev.get("text") or "")
+            self.spawn(self.pipe.mark_chat_answered(chat_key, int(ev["ts"])))
         elif t == "ready":
             log.info("WhatsApp подключён (%s), жду сообщений", ev.get("me"))
             db.kv_set(self.conn, "wa_me", ev.get("me") or "")

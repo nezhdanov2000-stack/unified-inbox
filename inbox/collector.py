@@ -113,6 +113,28 @@ class Collector:
                     n += 1
         log.info("Догоняю пропущенное: %d сообщ.", n)
 
+    async def on_outgoing(self, msg) -> None:
+        """Глеб написал в личный чат (с любого устройства): входящие до этого — «отвечено»."""
+        if not msg.is_private or msg.chat_id in config.IGNORE_CHAT_IDS:
+            return
+        await self.pipe.mark_chat_answered(f"tg:{msg.chat_id}", int(msg.date.timestamp()))
+
+    async def catch_up_answers(self) -> None:
+        """Ответы, отправленные, пока сервис был выключен."""
+        chats = [r[0] for r in self.conn.execute(
+            "SELECT DISTINCT chat_id FROM messages WHERE source=? AND status NOT IN ('отвечено')", (SOURCE,))]
+        n = 0
+        for chat_id in chats:
+            try:
+                last = await self.client.get_messages(chat_id, limit=1, from_user="me")
+            except Exception as e:
+                log.warning("Не проверить ответы в чате %s: %s", chat_id, e)
+                continue
+            if last:
+                n += len(await self.pipe.mark_chat_answered(f"tg:{chat_id}", int(last[0].date.timestamp())))
+        if n:
+            log.info("Догоняю ответы: отмечено «отвечено» %d", n)
+
     async def run(self) -> None:
         await self.client.connect()
         if not await self.client.is_user_authorized():
@@ -130,7 +152,15 @@ class Collector:
             except Exception:
                 log.exception("Ошибка обработки сообщения")
 
+        @self.client.on(events.NewMessage(outgoing=True))
+        async def out_handler(event):
+            try:
+                await self.on_outgoing(event.message)
+            except Exception:
+                log.exception("Ошибка обработки исходящего")
+
         await self.catch_up()
+        await self.catch_up_answers()
         asyncio.create_task(self.pipe.retry_loop())
         self.pipe.resume()
         log.info("Сборщик запущен, жду сообщений")

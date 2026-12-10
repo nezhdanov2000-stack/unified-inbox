@@ -25,6 +25,10 @@ log = logging.getLogger("pipeline")
 
 NOT_EVALUATED = "не оценено"
 EVALUATED = "оценено"
+ANSWERED = "отвечено"
+# уведомление по строкам, на которые уже ответили: повторы и сводка не нужны,
+# бот уберёт кнопку и переведёт в done
+NOTIF_ANSWERED = "answered"
 
 
 @dataclass
@@ -257,10 +261,51 @@ class Pipeline:
         if res.get("draft"):
             body += ["", f"✍️ Черновик (сам не отправляется):\n{res['draft']}"]
         state = "pending" if imp >= 3 else "digest"
+        ids = [r["id"] for r in rows]
+        answered = self.conn.execute(
+            f"SELECT COUNT(*) FROM messages WHERE id IN ({','.join('?' * len(ids))}) AND status=?",
+            (*ids, ANSWERED)).fetchone()[0]
+        if answered == len(ids):
+            state = NOTIF_ANSWERED  # Глеб ответил раньше, чем закончилась оценка
         self.conn.execute(
             "INSERT INTO notifications(message_ids, importance, body, state, next_at, created_at) VALUES(?,?,?,?,?,?)",
             (json.dumps([r["id"] for r in rows]), imp, "\n".join(body), state, db.now(), db.now()),
         )
+
+    # ---------- «отвечено» ----------
+    async def mark_answered(self, ids: list[str]) -> list[str]:
+        """Статус «отвечено» строкам и стоп повторам их уведомлений. Возвращает изменённые id."""
+        if not ids:
+            return []
+        q = ",".join("?" * len(ids))
+        changed = [r[0] for r in self.conn.execute(
+            f"SELECT id FROM messages WHERE id IN ({q}) AND status!=?", (*ids, ANSWERED))]
+        if not changed:
+            return []
+        with db.tx(self.conn):
+            self.conn.execute(f"UPDATE messages SET status=? WHERE id IN ({','.join('?' * len(changed))})",
+                              (ANSWERED, *changed))
+            ch = set(changed)
+            for n in self.conn.execute(
+                    "SELECT id, message_ids FROM notifications WHERE state IN ('pending','active','digest') "
+                    "AND importance>0").fetchall():
+                if ch & set(db.loads(n["message_ids"], [])):
+                    self.conn.execute("UPDATE notifications SET state=?, next_at=NULL WHERE id=?",
+                                      (NOTIF_ANSWERED, n["id"]))
+        log.info("Отвечено: %s", changed)
+        s = await self._sheets()
+        if s is not None:
+            try:
+                await asyncio.to_thread(with_retry, s.set_status, changed, ANSWERED)
+            except Exception as e:
+                log.error("Статус «отвечено» не записался в таблицу: %s", e)
+        return changed
+
+    async def mark_chat_answered(self, chat_key: str, until_ts: int) -> list[str]:
+        """Глеб написал в чат: всё входящее в нём до этого момента — «отвечено»."""
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT id FROM messages WHERE chat_key=? AND ts<=? AND status!=?", (chat_key, until_ts, ANSWERED))]
+        return await self.mark_answered(ids)
 
     # ---------- фон ----------
     def resume(self) -> None:

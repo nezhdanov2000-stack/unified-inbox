@@ -4,6 +4,7 @@
 - Важность 3–4: пуш и одно напоминание через NORMAL_REMINDER_SECONDS (1 ч), если не нажата.
 - Важность 1–2: только в дневной сводке в DIGEST_TIME.
 - «Прочитал» ставит статус «увидено» в БД и в листе «Входящие».
+- Если Глеб уже ответил (статус «отвечено»), повторы прекращаются, кнопка меняется на «✓ Отвечено».
 
 Бот отвечает только владельцу (OWNER_CHAT_ID). Никаких сообщений третьим лицам он не шлёт.
 Запуск: .venv/bin/python -m inbox.notifier
@@ -94,9 +95,13 @@ class Bot:
                 log.error("Не отправилось уведомление %s: %s", n["id"], e)
                 return  # попробуем на следующем круге
             ids = db.loads(n["bot_msg_ids"], []) + [mid]
+            # если пока слали, на сообщение ответили (state='answered'), состояние не трогаем:
+            # кнопку на только что отправленном уберёт sync_answered
             self.conn.execute(
-                "UPDATE notifications SET sends=sends+1, state=?, next_at=?, bot_msg_ids=? WHERE id=?",
-                (state, next_at, json.dumps(ids), n["id"]),
+                """UPDATE notifications SET sends=sends+1, bot_msg_ids=?,
+                   state=CASE WHEN state IN ('pending','active') THEN ? ELSE state END,
+                   next_at=CASE WHEN state IN ('pending','active') THEN ? ELSE NULL END WHERE id=?""",
+                (json.dumps(ids), state, next_at, n["id"]),
             )
             log.info("Уведомление %s (важность %s) отправлено, раз %s", n["id"], imp, sends + 1)
 
@@ -179,6 +184,18 @@ class Bot:
                 pass  # старое или уже изменённое сообщение
         await self.sync_seen()
 
+    async def sync_answered(self) -> None:
+        """Ответ уже отправлен (pipeline.mark_answered): убрать кнопку, закрыть уведомление."""
+        for n in self.conn.execute("SELECT id, bot_msg_ids FROM notifications WHERE state='answered'").fetchall():
+            for mid in db.loads(n["bot_msg_ids"], []):
+                try:
+                    await self.call("editMessageReplyMarkup", chat_id=self.owner, message_id=mid,
+                                    reply_markup={"inline_keyboard": [[{"text": "✓ Отвечено", "callback_data": "noop"}]]})
+                except RuntimeError:
+                    pass  # старое или уже изменённое сообщение
+            self.conn.execute("UPDATE notifications SET state='done', next_at=NULL WHERE id=?", (n["id"],))
+            log.info("Уведомление %s закрыто: на сообщение ответили", n["id"])
+
     async def sync_seen(self) -> None:
         pending = self.conn.execute(
             "SELECT id, message_ids FROM notifications WHERE state='acked' AND sheet_done=0").fetchall()
@@ -251,6 +268,7 @@ class Bot:
     async def schedule_loop(self) -> None:
         while True:
             try:
+                await self.sync_answered()
                 await self.dispatch()
                 await self.digest()
                 await self.sync_seen()
