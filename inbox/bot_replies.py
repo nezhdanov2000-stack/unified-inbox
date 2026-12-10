@@ -1,17 +1,13 @@
-"""Ответы из бота и из листа «Исходящие» (часть бота уведомлений).
+"""Ответы: логика без интерфейса (интерфейс — панель бота, panel.py).
 
-Бот:
-  «✍️ Ответить» под уведомлением (или реплай на уведомление) → Глеб пишет текст
-  или берёт черновик из таблицы → предпросмотр «Отправить / Изменить / Отмена» →
-  только после «Отправить» ответ попадает в очередь outbox. Итог (отправлено / ошибка)
-  бот дописывает в тот же предпросмотр.
-
-Лист «Исходящие»:
-  строки с командой «ответ» (или пустой) и статусом «подтверждено» → очередь.
+- Черновик ответа (запись outbox со статусом draft), текст от Глеба или черновик из таблицы,
+  предпросмотр, подтверждение → очередь; отправляют сборщики (outbox.Worker).
+- Лист «Исходящие»: строки с командой «ответ» (или пустой) и статусом «подтверждено» → очередь.
   Колонка «чат»: id строки «Входящих», ключ чата (tg:123, gmail-main:адрес), id чата
   Telegram или адрес почты. Статус дальше: отправляется → выполнено / ошибка.
+- Итоги отправки возвращаются панели короткими строками.
 
-Сами отправляют сборщики (outbox.Worker). Бот ничего не шлёт третьим лицам.
+Бот ничего не шлёт третьим лицам.
 """
 import asyncio
 import logging
@@ -25,15 +21,6 @@ log = logging.getLogger("notifier.replies")
 SHEET_POLL = 60
 SHEET_DONE, SHEET_ERROR, SHEET_QUEUED = "выполнено", "ошибка", "отправляется"
 SHEET_REPLY_CMDS = {"", "ответ", "ответить", "reply"}
-AWAIT_KEY = "reply_await"   # id записи outbox, для которой бот ждёт текст
-
-
-def _kb(*rows):
-    return {"inline_keyboard": [list(r) for r in rows]}
-
-
-def _btn(text, data):
-    return {"text": text, "callback_data": data}
 
 
 class Replies:
@@ -61,195 +48,42 @@ class Replies:
             return f"на «{row['kind']}» не отвечаем"
         return outbox.reply_block(row, set(self.mail))
 
-    def reply_button(self, notif_id: int) -> dict | None:
-        if self.block(self.target_of_notif(notif_id)) is None:
-            return _btn("✍️ Ответить", f"reply:{notif_id}")
-        return None
+    def replyable(self, notif_id: int) -> bool:
+        return self.block(self.target_of_notif(notif_id)) is None
 
-    # ---------- кнопки ----------
-    async def on_callback(self, data: str, cq: dict) -> bool:
-        kind, _, arg = data.partition(":")
-        handlers = {"reply": self.start, "rdraft": self.use_draft, "rsend": self.confirm,
-                    "redit": self.edit, "rcancel": self.cancel, "rretry": self.retry}
-        if kind not in handlers or not arg.isdigit():
-            return False
-        await handlers[kind](int(arg), cq)
-        return True
-
-    async def _answer(self, cq, text=""):
-        try:
-            await self.bot.call("answerCallbackQuery", callback_query_id=cq["id"], text=text)
-        except RuntimeError:
-            pass
-
-    async def _set_markup(self, mid, markup=None):
-        if not mid:
-            return
-        try:
-            await self.bot.call("editMessageReplyMarkup", chat_id=self.bot.owner, message_id=mid,
-                                reply_markup=markup or {"inline_keyboard": []})
-        except RuntimeError:
-            pass
-
-    async def _edit_text(self, mid, text, markup=None) -> bool:
-        try:
-            await self.bot.call("editMessageText", chat_id=self.bot.owner, message_id=mid,
-                                text=text[:self.bot.MAX_LEN], disable_web_page_preview=True,
-                                reply_markup=markup or {"inline_keyboard": []})
-            return True
-        except RuntimeError as e:
-            log.warning("Не отредактировалось сообщение %s: %s", mid, e)
-            return False
-
-    def _row(self, oid):
+    def row(self, oid):
         r = self.conn.execute("SELECT * FROM outbox WHERE id=?", (oid,)).fetchone()
         return dict(r) if r else None
 
-    def _drop_await(self, oid=None):
-        cur = db.kv_get(self.conn, AWAIT_KEY)
-        if cur and (oid is None or str(oid) == cur):
-            self.conn.execute("DELETE FROM kv WHERE k=?", (AWAIT_KEY,))
+    def new_draft(self, target) -> int:
+        return outbox.create(self.conn, origin="bot", target_id=target["id"], source=target["source"],
+                             text="", status=outbox.DRAFT)
 
-    async def start(self, notif_id: int, cq: dict | None) -> None:
-        target = self.target_of_notif(notif_id)
-        why = self.block(target)
-        if why:
-            if cq:
-                await self._answer(cq, f"Нельзя ответить: {why}")
-            return
-        await self._abandon_waiting()
-        oid = outbox.create(self.conn, origin="bot", target_id=target["id"], source=target["source"],
-                            text="", status=outbox.DRAFT)
-        db.kv_set(self.conn, AWAIT_KEY, oid)
-        if cq:
-            await self._answer(cq)
-        where = "Telegram" if target["source"] == "telegram" else f"почта {target['source']}"
-        text = (f"✍️ Ответ: {target['sender']} · {where}\n\n"
-                "Напишите текст ответа следующим сообщением или возьмите черновик из таблицы. "
-                "Сначала пришлю предпросмотр, без кнопки «Отправить» ничего не уйдёт.")
-        mid = await self.bot.send(text, None, markup=_kb(
-            [_btn("📝 Черновик из таблицы", f"rdraft:{oid}")], [_btn("✖️ Отмена", f"rcancel:{oid}")]))
-        self.conn.execute("UPDATE outbox SET bot_msg_id=? WHERE id=?", (mid, oid))
-
-    async def _abandon_waiting(self):
-        """Новый ответ начат, а старый так и остался без текста — отменить старый."""
-        cur = db.kv_get(self.conn, AWAIT_KEY)
-        if not cur:
-            return
-        o = self._row(int(cur))
-        self._drop_await()
+    def cancel_if_empty(self, oid) -> None:
+        o = self.row(oid) if oid else None
         if o and o["status"] == outbox.DRAFT and not o["text"]:
-            outbox.set_status(self.conn, o["id"], outbox.CANCELLED)
-            await self._set_markup(o["bot_msg_id"])
+            outbox.set_status(self.conn, oid, outbox.CANCELLED)
 
-    async def use_draft(self, oid: int, cq: dict) -> None:
-        o = self._row(oid)
-        if not o or o["status"] != outbox.DRAFT:
-            await self._answer(cq, "Уже не актуально")
-            return
+    async def take_draft(self, oid: int) -> str:
+        """Черновик из колонки «черновик» таблицы (Глеб мог его поправить), иначе из базы."""
+        o = self.row(oid)
         draft = ""
-        if self.bot.sheets is not None or await self.bot.ensure_sheets():
+        if await self.bot.ensure_sheets():
             try:
                 draft = await asyncio.to_thread(with_retry, self.bot.sheets.inbox_value, o["target_id"], "draft")
             except Exception as e:
                 log.warning("Черновик из таблицы не прочитался: %s", e)
-        if not draft.strip():
+        if not (draft or "").strip():
             r = self.conn.execute("SELECT draft FROM messages WHERE id=?", (o["target_id"],)).fetchone()
             draft = (r["draft"] if r else "") or ""
-        if not draft.strip():
-            await self._answer(cq, "Черновика нет: напишите текст сообщением")
-            return
-        await self._answer(cq)
-        self.conn.execute("UPDATE outbox SET text=?, updated_at=? WHERE id=?", (draft.strip(), db.now(), oid))
-        await self.preview(oid)
+        return draft.strip()
 
-    async def confirm(self, oid: int, cq: dict) -> None:
-        o = self._row(oid)
-        if not o or not (o["text"] or "").strip() or not o["preview"]:
-            await self._answer(cq, "Нечего отправлять")
-            return
-        if not outbox.set_status(self.conn, oid, outbox.CONFIRMED, only_from=(outbox.DRAFT,)):
-            await self._answer(cq, "Уже отправлено или отменено")
-            return
-        self._drop_await(oid)
-        await self._answer(cq, "Отправляю")
-        await self._edit_text(o["bot_msg_id"], o["preview"] + "\n\n⏳ В очереди на отправку…")
-        log.info("Ответ %s подтверждён (%s)", oid, o["source"])
+    def set_text(self, oid: int, text: str) -> None:
+        self.conn.execute("UPDATE outbox SET text=?, preview=NULL, updated_at=? WHERE id=?", (text, db.now(), oid))
 
-    async def edit(self, oid: int, cq: dict) -> None:
-        o = self._row(oid)
-        if not o or o["status"] != outbox.DRAFT:
-            await self._answer(cq, "Уже не актуально")
-            return
-        await self._abandon_waiting()
-        db.kv_set(self.conn, AWAIT_KEY, oid)
-        await self._answer(cq)
-        await self._edit_text(o["bot_msg_id"], (o["preview"] or "") + "\n\n✏️ Изменяется…")
-        mid = await self.bot.send("Пришлите новый текст ответа одним сообщением.", None,
-                                  markup=_kb([_btn("✖️ Отмена", f"rcancel:{oid}")]))
-        self.conn.execute("UPDATE outbox SET bot_msg_id=?, preview=NULL WHERE id=?", (mid, oid))
-
-    async def cancel(self, oid: int, cq: dict) -> None:
-        o = self._row(oid)
-        if not o or not outbox.set_status(self.conn, oid, outbox.CANCELLED, only_from=(outbox.DRAFT,)):
-            await self._answer(cq, "Уже отправлено или отменено")
-            return
-        self._drop_await(oid)
-        await self._answer(cq, "Отменено")
-        await self._edit_text(o["bot_msg_id"], (o["preview"] or "✍️ Ответ") + "\n\n✖️ Отменено, ничего не отправлено.")
-
-    async def retry(self, oid: int, cq: dict) -> None:
-        """После ошибки — снова предпросмотр; отправка опять только по кнопке."""
-        o = self._row(oid)
-        if not o or o["status"] != outbox.ERROR or o["origin"] != "bot":
-            await self._answer(cq, "Уже не актуально")
-            return
-        outbox.set_status(self.conn, oid, outbox.DRAFT, only_from=(outbox.ERROR,))
-        self.conn.execute("UPDATE outbox SET notified=1 WHERE id=?", (oid,))
-        await self._answer(cq)
-        await self._set_markup(o["bot_msg_id"])
-        await self.preview(oid)
-
-    # ---------- текст от Глеба ----------
-    async def on_text(self, text: str, msg: dict) -> bool:
-        """True, если текст — это ответ (ожидаемый или реплай на уведомление)."""
-        reply_to = (msg.get("reply_to_message") or {}).get("message_id")
-        if reply_to:
-            notif_id = self._notif_by_bot_msg(reply_to)
-            if notif_id:
-                await self._abandon_waiting()
-                target = self.target_of_notif(notif_id)
-                why = self.block(target)
-                if why:
-                    await self.bot.send(f"На это уведомление ответить нельзя: {why}.", None)
-                    return True
-                oid = outbox.create(self.conn, origin="bot", target_id=target["id"], source=target["source"],
-                                    text=text, status=outbox.DRAFT)
-                await self.preview(oid)
-                return True
-        cur = db.kv_get(self.conn, AWAIT_KEY)
-        if not cur:
-            return False
-        o = self._row(int(cur))
-        if not o or o["status"] != outbox.DRAFT:
-            self._drop_await()
-            return False
-        self._drop_await()
-        self.conn.execute("UPDATE outbox SET text=?, updated_at=? WHERE id=?", (text, db.now(), o["id"]))
-        await self._set_markup(o["bot_msg_id"])
-        await self.preview(o["id"])
-        return True
-
-    def _notif_by_bot_msg(self, mid: int) -> int | None:
-        for n in self.conn.execute("SELECT id, bot_msg_ids FROM notifications WHERE bot_msg_ids LIKE ?",
-                                   (f"%{mid}%",)).fetchall():
-            if mid in db.loads(n["bot_msg_ids"], []):
-                return n["id"]
-        return None
-
-    # ---------- предпросмотр ----------
-    async def preview(self, oid: int) -> None:
-        o = self._row(oid)
+    async def build_preview(self, oid: int, budget: int = 3300) -> tuple[str, bool]:
+        """(текст предпросмотра, можно ли отправлять). Сохраняет предпросмотр в outbox."""
+        o = self.row(oid)
         target = self.conn.execute("SELECT * FROM messages WHERE id=?", (o["target_id"],)).fetchone()
         text = o["text"] or ""
         can_send = bool(text.strip()) and target is not None
@@ -271,72 +105,97 @@ class Replies:
                 head = [f"⚠️ Не получилось подготовить письмо: {type(e).__name__}: {str(e)[:200]}"]
                 can_send = False
         body = text
-        budget = self.bot.MAX_LEN - 300 - sum(len(h) + 1 for h in head)
-        if len(body) > budget:
-            body = body[:budget] + "\n…(показано начало, уйдёт полностью)"
+        room = budget - sum(len(h) + 1 for h in head)
+        if len(body) > room:
+            body = body[:room] + "\n…(показано начало, уйдёт полностью)"
         preview = "\n".join(["👁 Предпросмотр ответа", *head, "───────────", body])
-        rows = []
-        if can_send:
-            rows.append([_btn("✅ Отправить", f"rsend:{oid}")])
-        rows.append([_btn("✏️ Изменить", f"redit:{oid}"), _btn("✖️ Отмена", f"rcancel:{oid}")])
-        mid = await self.bot.send(preview, None, markup=_kb(*rows))
-        self.conn.execute("UPDATE outbox SET preview=?, bot_msg_id=?, updated_at=? WHERE id=?",
-                          (preview, mid, db.now(), oid))
+        self.conn.execute("UPDATE outbox SET preview=?, updated_at=? WHERE id=?", (preview, db.now(), oid))
+        return preview, can_send
+
+    def confirm(self, oid: int) -> bool:
+        o = self.row(oid)
+        if not o or not (o["text"] or "").strip() or not o["preview"]:
+            return False
+        ok = outbox.set_status(self.conn, oid, outbox.CONFIRMED, only_from=(outbox.DRAFT,))
+        if ok:
+            log.info("Ответ %s подтверждён (%s)", oid, o["source"])
+        return ok
+
+    def cancel(self, oid: int) -> bool:
+        return outbox.set_status(self.conn, oid, outbox.CANCELLED, only_from=(outbox.DRAFT,))
+
+    def retry(self, oid: int) -> bool:
+        o = self.row(oid)
+        if not o or o["origin"] != "bot":
+            return False
+        ok = outbox.set_status(self.conn, oid, outbox.DRAFT, only_from=(outbox.ERROR,))
+        self.conn.execute("UPDATE outbox SET notified=1 WHERE id=?", (oid,))
+        return ok
+
+    def who(self, target_id: str) -> str:
+        r = self.conn.execute("SELECT sender FROM messages WHERE id=?", (target_id,)).fetchone()
+        return r["sender"] if r else target_id
 
     # ---------- итоги ----------
-    async def sync(self) -> None:
-        """Итог отправки: дописать в предпросмотр (бот) или в строку листа «Исходящие»."""
+    async def sync(self) -> list[tuple[str, int | None]]:
+        """Итоги отправки: [(строка для панели, id для «Ещё раз» или None)]; лист «Исходящие» обновляется."""
+        out = []
         for o in self.conn.execute(
                 "SELECT * FROM outbox WHERE status IN (?,?) AND notified=0 ORDER BY id",
                 (outbox.SENT, outbox.ERROR)).fetchall():
             o = dict(o)
             ok = o["status"] == outbox.SENT
-            if o["origin"] == "bot":
-                line = f"✅ Отправлено: {o['result']}" if ok else f"❌ Не отправлено: {o['result']}"
-                markup = None if ok else _kb([_btn("🔁 Ещё раз", f"rretry:{o['id']}")])
-                if not await self._edit_text(o["bot_msg_id"], (o["preview"] or "") + "\n\n" + line, markup):
-                    await self.bot.send(line, None, markup=markup)
-            else:
+            who = self.who(o["target_id"])
+            if o["origin"] == "sheet":
                 if not await self.bot.ensure_sheets():
-                    return
+                    break
                 try:
                     await asyncio.to_thread(with_retry, self.bot.sheets.update_outbox, 2,
                                             {"статус": SHEET_DONE if ok else SHEET_ERROR,
                                              "результат": o["result"] or ""}, o["sheet_id"])
                 except Exception as e:
                     log.error("Итог не записался в «Исходящие»: %s", e)
-                    return
-                target = self.conn.execute("SELECT sender FROM messages WHERE id=?", (o["target_id"],)).fetchone()
-                who = target["sender"] if target else o["target_id"]
-                await self.bot.send(f"📤 Лист «Исходящие», ответ для {who}:\n"
-                                    f"{'✅ отправлено' if ok else '❌ ошибка'} — {o['result']}", None)
+                    break
+                where = "«Исходящие»: "
+            else:
+                where = ""
+            if ok:
+                out.append((f"✅ {where}отправлено → {who}", None))
+            else:
+                out.append((f"❌ {where}не отправлено → {who}: {o['result']}",
+                            o["id"] if o["origin"] == "bot" else None))
             self.conn.execute("UPDATE outbox SET notified=1 WHERE id=?", (o["id"],))
+        return out
 
     # ---------- лист «Исходящие» ----------
-    async def poll_sheet(self) -> None:
+    async def poll_sheet(self) -> list[str]:
         loop = asyncio.get_running_loop()
         if loop.time() < self.next_sheet:
-            return
+            return []
         self.next_sheet = loop.time() + SHEET_POLL
         if not await self.bot.ensure_sheets():
-            return
+            return []
         sh = self.bot.sheets
         try:
             rows = await asyncio.to_thread(with_retry, sh.outbox_rows)
         except Exception as e:
             log.error("Лист «Исходящие» не прочитался: %s", e)
-            return
+            return []
+        flashes = []
         for rownum, r in rows:
             if (r.get("статус") or "").strip().lower() != "подтверждено":
                 continue
             if (r.get("команда") or "").strip().lower() not in SHEET_REPLY_CMDS:
                 continue  # «в корзину», «отписаться» — следующие этапы
             try:
-                await self._sheet_row(sh, rownum, r)
+                f = await self._sheet_row(sh, rownum, r)
+                if f:
+                    flashes.append(f)
             except Exception as e:
                 log.error("Строка %d «Исходящих» не обработана: %s", rownum, e)
+        return flashes
 
-    async def _sheet_row(self, sh, rownum: int, r: dict) -> None:
+    async def _sheet_row(self, sh, rownum: int, r: dict) -> str | None:
         sid = (r.get("id") or "").strip()
         if not sid:
             sid = f"out-{db.now()}-{rownum}"
@@ -346,7 +205,7 @@ class Replies:
             st = {outbox.SENT: SHEET_DONE, outbox.ERROR: SHEET_ERROR}.get(prev["status"], SHEET_QUEUED)
             await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
                                     {"статус": st, "результат": prev["result"] or ""}, sid)
-            return
+            return None
         text = (r.get("текст") or "").strip()
         source = (r.get("источник") or "").strip().lower()
         target = outbox.resolve_target(self.conn, r.get("чат") or "", source)
@@ -365,10 +224,10 @@ class Replies:
             log.warning("«Исходящие» %s: %s", sid, err)
             await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
                                     {"статус": SHEET_ERROR, "результат": err}, sid)
-            await self.bot.send(f"📤 Лист «Исходящие», строка {sid}: не отправлено — {err}", None)
-            return
+            return f"❌ «Исходящие», строка {sid}: {err}"
         outbox.create(self.conn, origin="sheet", sheet_id=sid, target_id=target["id"],
                       source=target["source"], text=text, status=outbox.CONFIRMED)
         log.info("«Исходящие» %s → очередь (%s, %s)", sid, target["source"], target["sender"])
         await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
                                 {"статус": SHEET_QUEUED, "результат": f"в очереди: {target['sender']}"}, sid)
+        return f"⏳ «Исходящие»: ответ для {target['sender']} в очереди"

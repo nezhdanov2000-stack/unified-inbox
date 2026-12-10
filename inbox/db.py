@@ -84,6 +84,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, source);
+
+-- Служебные предупреждения сборщиков (alerts.py): бот показывает их строкой «⚠️» в панели.
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    shown INTEGER NOT NULL DEFAULT 0,      -- панель уже переслана со звуком
+    dismissed INTEGER NOT NULL DEFAULT 0   -- нажато «✓ Понял»
+);
 """
 
 
@@ -93,6 +102,8 @@ MIGRATIONS = {
         "chat_key": "TEXT",   # ключ debounce/группировки: tg:<chat_id>, gmail-main:<адрес>
         "kind": "TEXT",       # тип: личное / письмо / рассылка / промо
         "meta": "TEXT",       # JSON: тема, Message-ID, List-Unsubscribe и т.п.
+        "topic": "TEXT",      # тема в 4–6 словах для панели бота
+        "category": "TEXT",   # учёба / работа / ученики / личное / прочее (фильтры панели)
     },
 }
 

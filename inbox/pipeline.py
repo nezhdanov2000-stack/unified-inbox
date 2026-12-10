@@ -144,12 +144,14 @@ class Pipeline:
         with db.tx(self.conn):
             cur = self.conn.execute(
                 """INSERT OR IGNORE INTO messages(id, source, chat_id, msg_id, chat_key, sender, text, ts, kind,
-                   media_kind, media_text, media_path, frames, meta, eval_status, importance, summary, reason, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   media_kind, media_text, media_path, frames, meta, eval_status, importance, summary, reason,
+                   topic, category, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (m.id, m.source, m.chat_id, m.msg_id, m.chat_key, m.sender, m.text, m.ts, m.kind,
                  m.media_kind, m.media_text, m.media_path, json.dumps(m.frames),
                  json.dumps(m.meta, ensure_ascii=False) if m.meta else None,
                  EVALUATED if p else NOT_EVALUATED, p.get("importance"), p.get("summary"), p.get("reason"),
+                 p.get("topic"), p.get("category") or ("прочее" if p else None),
                  db.now()),
             )
             if cur.rowcount == 0:
@@ -228,10 +230,10 @@ class Pipeline:
                 for mid in ids:
                     self.conn.execute(
                         """UPDATE messages SET eval_status=?, importance=?, summary=?, reason=?,
-                           lesson=?, draft=? WHERE id=?""",
+                           lesson=?, draft=?, topic=?, category=? WHERE id=?""",
                         (EVALUATED, res["importance"], res["summary"], res["reason"],
                          json.dumps(res["lesson"], ensure_ascii=False) if res["lesson"] else None,
-                         res["draft"], mid),
+                         res["draft"], res.get("topic"), res.get("category"), mid),
                     )
                 self.add_notification(rows, res)
             log.info("Оценено %s: важность %s — %s", ids, res["importance"], res["summary"])
