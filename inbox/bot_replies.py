@@ -160,9 +160,9 @@ class Replies:
             else:
                 where = ""
             if ok:
-                out.append((f"✅ {where}отправлено → {who}", None))
+                out.append((f"✅ {where}Ответ отправлен: {who}", None))
             else:
-                out.append((f"❌ {where}не отправлено → {who}: {o['result']}",
+                out.append((f"❌ {where}Ответ не ушёл ({who}): {o['result']}",
                             o["id"] if o["origin"] == "bot" else None))
             self.conn.execute("UPDATE outbox SET notified=1 WHERE id=?", (o["id"],))
         return out
