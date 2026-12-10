@@ -48,14 +48,25 @@ RESULT_SCHEMA = {
                 "tz_hint": {"type": ["string", "null"]},
                 "quote": {"type": "string"},
                 "student": {"type": ["string", "null"]},
+                "action": {"type": "string", "enum": ["new", "reschedule", "cancel"]},
+                "original": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "object",
+                         "properties": {"date": {"type": "string"}, "start": {"type": ["string", "null"]}},
+                         "required": ["date", "start"]},
+                    ]
+                },
             },
-            "required": ["detected", "kind", "proposed", "duration_min", "tz_hint", "quote", "student"],
+            "required": ["detected", "kind", "proposed", "duration_min", "tz_hint", "quote", "student",
+                         "action", "original"],
         },
+        "pending_choice": {"type": ["integer", "null"]},
         "draft": {"type": ["string", "null"]},
         "topic": {"type": "string"},
         "category": {"type": "string", "enum": ["учёба", "работа", "ученики", "личное", "прочее"]},
     },
-    "required": ["importance", "summary", "reason", "meeting", "draft", "topic", "category"],
+    "required": ["importance", "summary", "reason", "meeting", "draft", "topic", "category", "pending_choice"],
 }
 
 SYSTEM_PROMPT = """Ты сортируешь личные входящие сообщения и письма Глеба (он репетитор/преподаватель, ведёт учеников).
@@ -82,8 +93,10 @@ SYSTEM_PROMPT = """Ты сортируешь личные входящие со�
   duration_min — длительность в минутах, если названа или очевидна (занятие обычно 60), иначе null;
   tz_hint — пояс, если он назван или явно следует из текста («по МСК» → "Europe/Moscow"), иначе null;
   quote — дословная короткая цитата с предложением;
-  student — имя ученика, если это занятие, иначе null.
-  Простая отмена занятия без нового времени — detected false.
+  student — имя ученика, если это занятие, иначе null;
+  action — new (новая встреча), reschedule (перенос уже назначенного занятия/встречи на другое время), cancel (отмена занятия без нового времени: тогда detected true, proposed []);
+  original — для reschedule и cancel: исходные дата и время занятия {date: "YYYY-MM-DD", start: "HH:MM" или null} (в поясе собеседника, даты от времени сообщения); иначе null.
+- pending_choice: только если ниже дан блок «Ожидающая встреча» — номер варианта, который собеседник ясно подтвердил; иначе null.
 - topic: тема в 4–6 словах для строки списка, по-русски, без имени отправителя (например «перенос занятия на пятницу», «счёт за интернет до 15-го»).
 - category: одно из
   «учёба» — собственная учёба Глеба: университет, преподаватели, научный руководитель, курсы, статьи и конференции;
@@ -127,7 +140,7 @@ def _image_block(path: str) -> dict | None:
                                         "data": base64.b64encode(p.read_bytes()).decode()}}
 
 
-def build_content(sender: str, messages: list[dict], context: list[str]) -> list[dict]:
+def build_content(sender: str, messages: list[dict], context: list[str], pending: str | None = None) -> list[dict]:
     """messages: строки из БД (dict) одной пачки по порядку."""
     now = datetime.now().astimezone()
     first = messages[0]
@@ -152,6 +165,8 @@ def build_content(sender: str, messages: list[dict], context: list[str]) -> list
     if context:
         lines.append("\nПредыдущая переписка (для контекста, уже не новое):")
         lines += context
+    if pending:
+        lines.append("\n" + pending)
     lines.append("\nНовые сообщения для оценки (в скобках дата и время отправки, пояс сервера):")
     content: list[dict] = []
     images = 0
@@ -217,7 +232,16 @@ def normalize_meeting(m) -> dict | None:
         "tz_hint": str(m["tz_hint"])[:40] if m.get("tz_hint") else None,
         "quote": str(m.get("quote") or "")[:300],
         "student": str(m["student"])[:80] if m.get("student") else None,
+        "action": m.get("action") if m.get("action") in ("new", "reschedule", "cancel") else "new",
+        "original": _original(m.get("original")),
     }
+
+
+def _original(o) -> dict | None:
+    if not isinstance(o, dict) or not _DATE.match(str(o.get("date") or "")):
+        return None
+    st = o.get("start")
+    return {"date": o["date"], "start": st if st and _HM.match(str(st)) else None}
 
 
 def lesson_from_meeting(m: dict | None) -> dict | None:
@@ -255,6 +279,7 @@ def _parse(obj_or_text) -> dict:
         "draft": (str(data["draft"])[:2000] if data.get("draft") else None),
         "topic": str(data.get("topic") or "")[:80] or None,
         "category": data.get("category") if data.get("category") in CATEGORIES else "прочее",
+        "pending_choice": data.get("pending_choice") if isinstance(data.get("pending_choice"), int) else None,
     }
 
 
@@ -303,8 +328,11 @@ async def run_claude(system_prompt: str, schema: dict, content: list[dict]) -> d
     return result.get("structured_output") or result.get("result")
 
 
-async def evaluate(sender: str, messages: list[dict], context: list[str]) -> dict:
-    res = _parse(await run_claude(SYSTEM_PROMPT, RESULT_SCHEMA, build_content(sender, messages, context)))
+async def evaluate(sender: str, messages: list[dict], context: list[str], pending: str | None = None) -> dict:
+    """pending — текст о встрече, которую Глеб уже предложил в этом чате (pending.context_for_model)."""
+    res = _parse(await run_claude(SYSTEM_PROMPT, RESULT_SCHEMA, build_content(sender, messages, context, pending)))
+    if not pending:
+        res["pending_choice"] = None
     # приглашение в письме (.ics) разобрано кодом — оно точнее модели
     for m in reversed(messages):
         inv = (json.loads(m.get("meta") or "{}") or {}).get("invite")

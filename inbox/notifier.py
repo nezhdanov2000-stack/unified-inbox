@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from . import config, db, outbox
+from . import config, db, outbox, pending
 from .bank import KIND as BANK
 from .bot_replies import Replies
 from .panel import Panel, group_of, short_name
@@ -206,6 +206,8 @@ class Bot:
         async with p.lock:
             sound = self.dispatch()
             changed = self.sync_answered()
+            if pending.expire(self.conn):  # предложенные 7 дней без ответа → dropped
+                changed = True
             for line, retry in await self.replies.sync():
                 p.flash(line)
                 if retry:

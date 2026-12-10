@@ -14,7 +14,9 @@
 как предварительное) можно исключить.
 
 Доступ: сервисный аккаунт (GOOGLE_SA_FILE), календари открыты ему владельцем.
-Событий этот модуль не создаёт.
+Запись (только основной календарь CALENDAR_PRIMARY_ID и только после нажатия
+Глеба в панели, см. pending.py): create_event, find_lesson, move_event, delete_event.
+Уроки — зелёные (colorId 10, как существующие), остальные встречи — никогда не зелёные.
 """
 import logging
 import re
@@ -33,6 +35,11 @@ TZ = ZoneInfo(config.MEET_TZ)
 API = "https://www.googleapis.com/calendar/v3"
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly",
           "https://www.googleapis.com/auth/spreadsheets.readonly"]
+WRITE_SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
+LESSON_COLOR = "10"            # «базилик»: так размечены уроки в календаре
+GREEN_COLORS = {"2", "10"}     # шалфей и базилик — для остальных встреч не использовать
+OTHER_COLOR = "7"              # «павлиний»
+REMINDER_MIN = 30
 # цвета событий Google (colorId)
 COLORS = {"1": "лавандовый", "2": "шалфей", "3": "виноградный", "4": "фламинго", "5": "банановый",
           "6": "мандариновый", "7": "павлиний", "8": "графитовый", "9": "черничный", "10": "базилик",
@@ -52,6 +59,7 @@ class Busy:
     ical_uid: str | None = None
     all_day: bool = False
     tentative: bool = False
+    event_id: str | None = None
 
     def short(self) -> str:
         if self.all_day:
@@ -114,10 +122,12 @@ def compute_free(busy: list[Busy], day_from: date, day_to: date, duration: timed
     return out
 
 
-def conflicts(start: datetime, end: datetime, busy: list[Busy], exclude_uid: str | None = None) -> list[Busy]:
+def conflicts(start: datetime, end: datetime, busy: list[Busy], exclude_uid: str | None = None,
+              exclude_event: str | None = None) -> list[Busy]:
     """События, которые пересекаются с [start, end). Встык — не пересечение."""
     return [b for b in busy if b.start < end and start < b.end
-            and not (exclude_uid and b.ical_uid == exclude_uid)]
+            and not (exclude_uid and b.ical_uid == exclude_uid)
+            and not (exclude_event and b.event_id == exclude_event)]
 
 
 def within_hours(start: datetime, end: datetime) -> bool:
@@ -148,7 +158,7 @@ def busy_from_items(items: list[dict], calendar: str) -> list[Busy]:
             start = datetime.fromisoformat(st["dateTime"]).astimezone(TZ)
             end = datetime.fromisoformat(en["dateTime"]).astimezone(TZ)
         out.append(Busy(start, end, title, COLORS.get(str(ev.get("colorId") or ""), ""), calendar,
-                        ev.get("iCalUID"), all_day,
+                        ev.get("iCalUID"), all_day, event_id=ev.get("id"),
                         tentative=(ev.get("status") == "tentative"
                                    or bool(me and me.get("responseStatus") in ("needsAction", "tentative")))))
     return out
@@ -213,6 +223,102 @@ def free_slots(day_from: date, day_to: date, duration: timedelta | int,
 def check_option(start: datetime, end: datetime, exclude_uid: str | None = None) -> list[Busy]:
     """Свежая проверка одного варианта по календарю."""
     return conflicts(start, end, get_busy(start - timedelta(hours=12), end + timedelta(hours=12)), exclude_uid)
+
+
+# ---------- запись в основной календарь ----------
+_wsession = None
+
+
+def write_session():
+    global _wsession
+    with _lock:
+        if _wsession is None:
+            from google.auth.transport.requests import AuthorizedSession
+            from google.oauth2.service_account import Credentials
+            _wsession = AuthorizedSession(
+                Credentials.from_service_account_file(str(config.GOOGLE_SA_FILE), scopes=WRITE_SCOPES))
+        return _wsession
+
+
+def _primary_url(event_id: str | None = None) -> str:
+    if not config.CALENDAR_PRIMARY_ID:
+        raise RuntimeError("CALENDAR_PRIMARY_ID не задан в .env")
+    url = f"{API}/calendars/{quote(config.CALENDAR_PRIMARY_ID)}/events"
+    return url + (f"/{quote(event_id)}" if event_id else "")
+
+
+def _check(r, what: str) -> dict:
+    if r.status_code == 403:
+        raise PermissionError(f"{what}: нет права на изменение основного календаря (HTTP 403)")
+    if r.status_code == 404:
+        raise LookupError(f"{what}: событие не найдено (HTTP 404)")
+    r.raise_for_status()
+    return r.json() if r.content else {}
+
+
+def event_body(summary: str, start: datetime, end: datetime, lesson: bool, description: str = "") -> dict:
+    body = {
+        "summary": summary,
+        "start": {"dateTime": start.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ},
+        "end": {"dateTime": end.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ},
+        "colorId": LESSON_COLOR if lesson else OTHER_COLOR,
+    }
+    if not lesson:
+        body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": REMINDER_MIN}]}
+    if description:
+        body["description"] = description
+    assert lesson or body["colorId"] not in GREEN_COLORS
+    return body  # без attendees: гостей не приглашаем
+
+
+def create_event(summary: str, start: datetime, end: datetime, lesson: bool, description: str = "") -> dict:
+    r = write_session().post(_primary_url(), json=event_body(summary, start, end, lesson, description),
+                             params={"sendUpdates": "none"}, timeout=30)
+    return _check(r, "создание события")
+
+
+def move_event(event_id: str, start: datetime, end: datetime) -> dict:
+    body = {"start": {"dateTime": start.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ},
+            "end": {"dateTime": end.astimezone(TZ).isoformat(), "timeZone": config.MEET_TZ}}
+    r = write_session().patch(_primary_url(event_id), json=body, params={"sendUpdates": "none"}, timeout=30)
+    return _check(r, "перенос события")
+
+
+def delete_event(event_id: str) -> None:
+    r = write_session().delete(_primary_url(event_id), params={"sendUpdates": "none"}, timeout=30)
+    if r.status_code == 410:
+        return  # уже удалено
+    _check(r, "удаление события")
+
+
+def get_event(event_id: str) -> dict:
+    return _check(write_session().get(_primary_url(event_id), timeout=30), "чтение события")
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("\ufe0f", "")).strip().casefold()
+
+
+def pick_lesson(items: list[dict], name: str, start_hint: datetime | None = None) -> dict | None:
+    """Зелёное событие ученика среди events.list (без сети, для тестов)."""
+    found = [ev for ev in items
+             if ev.get("status") != "cancelled" and "dateTime" in (ev.get("start") or {})
+             and ev.get("colorId") == LESSON_COLOR and _norm(ev.get("summary")) == _norm(name)]
+    if not found:
+        return None
+    if start_hint is None:
+        return found[0]
+    return min(found, key=lambda ev: abs((datetime.fromisoformat(ev["start"]["dateTime"]) - start_hint)
+                                         .total_seconds()))
+
+
+def find_lesson(name: str, day: date, start_hint: datetime | None = None) -> dict | None:
+    """Зелёное событие урока этого ученика в основном календаре на дату (для переноса и отмены)."""
+    start, end = day_range(day, day)
+    r = write_session().get(_primary_url(), params={
+        "timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents": "true",
+        "orderBy": "startTime", "maxResults": 100, "timeZone": config.MEET_TZ}, timeout=30)
+    return pick_lesson(_check(r, "поиск урока").get("items", []), name, start_hint)
 
 
 # ---------- ученики (таблица Students, только чтение) ----------

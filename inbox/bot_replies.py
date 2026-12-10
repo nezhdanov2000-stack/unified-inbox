@@ -12,7 +12,7 @@
 import asyncio
 import logging
 
-from . import db, mail_send, outbox
+from . import actions, db, mail_send, outbox
 from .mail_accounts import load_accounts
 from .sheets import with_retry
 
@@ -123,6 +123,8 @@ class Replies:
         ok = outbox.set_status(self.conn, oid, outbox.CONFIRMED, only_from=(outbox.DRAFT,))
         if ok:
             log.info("Ответ %s подтверждён (%s)", oid, o["source"])
+            actions.record("reply_confirmed", outbox_id=oid, source=o["source"], target=o["target_id"],
+                           to=self.who(o["target_id"]), text=o["text"])
         return ok
 
     def cancel(self, oid: int) -> bool:
@@ -231,6 +233,8 @@ class Replies:
             return f"❌ «Исходящие», строка {sid}: {err}"
         outbox.create(self.conn, origin="sheet", sheet_id=sid, target_id=target["id"],
                       source=target["source"], text=text, status=outbox.CONFIRMED)
+        actions.record("reply_confirmed", origin="sheet", sheet_id=sid, source=target["source"],
+                       target=target["id"], to=target["sender"], text=text)
         log.info("«Исходящие» %s → очередь (%s, %s)", sid, target["source"], target["sender"])
         await asyncio.to_thread(with_retry, sh.update_outbox, rownum,
                                 {"статус": SHEET_QUEUED, "результат": f"в очереди: {target['sender']}"}, sid)

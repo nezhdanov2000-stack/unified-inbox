@@ -19,6 +19,7 @@ from typing import Awaitable, Callable
 
 from . import config, db
 from . import meeting as mtg
+from . import pending
 from .evaluator import evaluate
 from .sheets import TEXT_LIMIT, Sheets, with_retry
 
@@ -233,17 +234,29 @@ class Pipeline:
                     context = await self.context_fn(chat_key, rows)
                 except Exception as e:
                     log.warning("Нет контекста для %s: %s", chat_key, e)
+            pend = pending.open_for_chat(self.conn, chat_key)
             try:
                 async with self.claude_sem:
-                    res = await evaluate(rows[-1]["sender"], rows, context)
+                    res = await evaluate(rows[-1]["sender"], rows, context,
+                                         pending.context_for_model(pend) if pend else None)
             except Exception as e:
                 self.conn.execute(
                     f"UPDATE messages SET eval_attempts=eval_attempts+1 WHERE id IN ({','.join('?' * len(ids))})", ids)
                 log.error("Оценка не удалась для %s (%d сообщ.): %s", chat_key, len(ids), e)
                 return
 
+            if pend and res.get("pending_choice"):
+                agreed = pending.choose(self.conn, pend["id"], res["pending_choice"])
+                if agreed:  # собеседник подтвердил слот: в панели «Поставить в календарь?»
+                    res["importance"] = max(res["importance"], 3)
+                    res["summary"] = f"✅ Подтвердил {pending.slot_str(agreed['slot'])}. {res['summary']}"[:500]
+                    log.info("Встреча %s: подтверждён слот %s", chat_key, pending.slot_str(agreed["slot"]))
             meeting_json = None
-            if res.get("meeting"):
+            if res.get("meeting") and res["meeting"].get("action") == "cancel":
+                analysis = mtg.cancel_analysis(res["meeting"])
+                res["importance"] = max(res["importance"], 3)
+                meeting_json = json.dumps({"meeting": res["meeting"], "analysis": analysis}, ensure_ascii=False)
+            elif res.get("meeting"):
                 analysis = await self.analyze_meeting(chat_key, rows, res["meeting"])
                 res["importance"] = max(res["importance"], 3)  # встреча — не ниже «среднего»
                 res["draft"] = mtg.draft_of(analysis) or res["draft"]

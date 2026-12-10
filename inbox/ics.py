@@ -78,6 +78,8 @@ def to_meeting(inv: dict) -> dict:
         "tz_hint": config.MEET_TZ,
         "quote": f"Приглашение: {inv.get('summary') or '(без темы)'}"[:300],
         "student": None,
+        "action": "new",
+        "original": None,
         "ical_uid": inv.get("uid"),
         "source": "ics",
     }

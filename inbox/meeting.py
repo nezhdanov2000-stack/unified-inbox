@@ -244,6 +244,16 @@ def failed(err: Exception) -> dict:
             "student_id": None, "busy": [], "checks": [], "dropped": [], "error": True}
 
 
+def cancel_analysis(meeting: dict) -> dict:
+    """Отмена урока: календарь сверять не нужно, второй вызов не делаем."""
+    o = meeting.get("original") or {}
+    when = " ".join(x for x in (o.get("date"), o.get("start")) if x) or "дата не названа"
+    return {"status": STATUS["unclear"], "verdict": "unclear", "options": [], "conflict_text": None,
+            "tz_assumed": meeting.get("tz_hint") or "", "tz_confidence": "", "accept_reply_text": None,
+            "student_id": None, "note": f"Отмена занятия ({when}).", "busy": [], "checks": [], "dropped": [],
+            "cancel": True}
+
+
 def draft_of(a: dict) -> str | None:
     """Черновик для колонки «черновик»: согласие, если свободно, иначе первый вариант."""
     if a.get("verdict") == "free" and a.get("accept_reply_text"):
@@ -255,6 +265,9 @@ def draft_of(a: dict) -> str | None:
 
 # ---------- представление (таблица и панель) ----------
 def proposed_str(meeting: dict) -> str:
+    if meeting.get("action") == "cancel":
+        o = meeting.get("original") or {}
+        return "отмена: " + (" ".join(x for x in (o.get("date"), o.get("start")) if x) or "дата не названа")
     parts = []
     for p in meeting.get("proposed") or []:
         s = p["date"] + (f" {p['start']}" if p.get("start") else "") + (f"–{p['end']}" if p.get("end") else "")

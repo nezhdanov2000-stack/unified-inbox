@@ -1,0 +1,264 @@
+"""Ожидающие встречи (таблица pending_meetings) и действия с календарём.
+
+Жизненный цикл:
+- Глеб выбрал в панели «Вариант N» и отправил ответ → proposed (слоты: все варианты, выбранный первым).
+- «Согласиться» → agreed (agreed_by=me, слот = предложенное время).
+- Следующее сообщение из этого чата: модель видит слоты и говорит, какой подтвердили
+  (pending_choice) → agreed (agreed_by=them). В панели: «Подтвердил <слот>. Поставить в календарь?».
+- «Поставить в календарь» → экран подтверждения → событие → scheduled (event_id).
+- proposed без ответа 7 дней → dropped. agreed, чей слот уже прошёл, → dropped.
+
+Календарь меняется только здесь и только по нажатию Глеба (две кнопки):
+урок — зелёное событие с именем из Students; перенос урока — patch найденного
+зелёного события; отмена — удаление после отдельного подтверждения; остальное —
+«<кто> — <тема>», не зелёное, напоминание за 30 минут, без гостей.
+Перед записью — свежая проверка конфликтов. Всё пишется в data/actions.log.
+"""
+import json
+import logging
+import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from . import actions, db, gcal
+
+log = logging.getLogger("pending")
+
+PROPOSED, AGREED, SCHEDULED, DROPPED = "proposed", "agreed", "scheduled", "dropped"
+EXPIRE_DAYS = 7
+DEFAULT_MIN = 60
+TZ = gcal.TZ
+
+
+# ---------- слоты ----------
+def slot_str(slot: dict) -> str:
+    s, e = datetime.fromisoformat(slot["start"]).astimezone(TZ), datetime.fromisoformat(slot["end"]).astimezone(TZ)
+    return f"{gcal.fmt(s)}–{e:%H:%M}"
+
+
+def _tz(name: str | None):
+    n = (name or "").strip()
+    low = n.lower()
+    if not n or "bangkok" in low or "+7" in low or "бангкок" in low:
+        return TZ
+    if "moscow" in low or "мск" in low or "+3" in low or "москв" in low:
+        return ZoneInfo("Europe/Moscow")
+    try:
+        return ZoneInfo(n)
+    except Exception:
+        return TZ
+
+
+def proposed_slot(meeting: dict, analysis: dict) -> dict | None:
+    """Предложенное собеседником время -> слот по Бангкоку (в поясе, который определил анализ)."""
+    p = next((p for p in meeting.get("proposed") or [] if p.get("start")), None)
+    if not p:
+        return None
+    tz = _tz(analysis.get("tz_assumed") or meeting.get("tz_hint"))
+    try:
+        s = datetime.fromisoformat(f"{p['date']}T{p['start']}").replace(tzinfo=tz)
+    except ValueError:
+        return None
+    e = s + timedelta(minutes=meeting.get("duration_min") or DEFAULT_MIN)
+    if p.get("end"):
+        try:
+            e2 = datetime.fromisoformat(f"{p['date']}T{p['end']}").replace(tzinfo=tz)
+            e = e2 if e2 > s else e
+        except ValueError:
+            pass
+    return {"start": s.astimezone(TZ).isoformat(), "end": e.astimezone(TZ).isoformat()}
+
+
+def original_of(meeting: dict) -> dict | None:
+    o = meeting.get("original")
+    return o if isinstance(o, dict) and o.get("date") else None
+
+
+# ---------- таблица ----------
+def create(conn, *, msg: dict, meeting: dict, analysis: dict, slots: list[dict], status: str,
+           agreed_by: str | None = None, outbox_id: int | None = None) -> int:
+    """Новая ожидающая встреча; прежние незакрытые по этому чату → dropped (их сменила эта)."""
+    now = db.now()
+    with db.tx(conn):
+        conn.execute("UPDATE pending_meetings SET status=?, updated_at=?, note='заменена новой' "
+                     "WHERE chat_key=? AND status IN (?,?)", (DROPPED, now, msg["chat_key"], PROPOSED, AGREED))
+        cur = conn.execute(
+            """INSERT INTO pending_meetings(chat_key, source, message_id, who, kind, action, original, topic, slots,
+               slot, student_id, status, agreed_by, outbox_id, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (msg["chat_key"], msg["source"], msg["id"], msg.get("sender") or "?", meeting.get("kind") or "other",
+             meeting.get("action") or "new", json.dumps(original_of(meeting)) if original_of(meeting) else None,
+             msg.get("topic") or msg.get("summary") or "", json.dumps(slots),
+             json.dumps(slots[0]) if status == AGREED and slots else None,
+             analysis.get("student_id"), status, agreed_by, outbox_id, now, now))
+    pid = cur.lastrowid
+    actions.record("meeting_" + status, pending_id=pid, chat=msg["chat_key"], who=msg.get("sender"),
+                   kind=meeting.get("kind"), meeting_action=meeting.get("action") or "new",
+                   slots=[slot_str(s) for s in slots], by=agreed_by or "me")
+    return pid
+
+
+def get(conn, pid: int) -> dict | None:
+    r = conn.execute("SELECT * FROM pending_meetings WHERE id=?", (pid,)).fetchone()
+    if not r:
+        return None
+    d = dict(r)
+    d["slots"] = db.loads(d["slots"], []) or []
+    d["slot"] = db.loads(d["slot"], None)
+    d["original"] = db.loads(d["original"], None)
+    return d
+
+
+def open_for_chat(conn, chat_key: str) -> dict | None:
+    r = conn.execute("SELECT id FROM pending_meetings WHERE chat_key=? AND status=? ORDER BY id DESC LIMIT 1",
+                     (chat_key, PROPOSED)).fetchone()
+    return get(conn, r["id"]) if r else None
+
+
+def actionable(conn) -> list[dict]:
+    """Согласованные, но ещё не в календаре: для панели."""
+    return [get(conn, r["id"]) for r in conn.execute(
+        "SELECT id FROM pending_meetings WHERE status=? ORDER BY updated_at", (AGREED,)).fetchall()]
+
+
+def choose(conn, pid: int, index: int, by: str = "them") -> dict | None:
+    """Собеседник подтвердил слот № index (с 1)."""
+    p = get(conn, pid)
+    if not p or p["status"] != PROPOSED or not 1 <= index <= len(p["slots"]):
+        return None
+    slot = p["slots"][index - 1]
+    conn.execute("UPDATE pending_meetings SET status=?, slot=?, agreed_by=?, updated_at=? WHERE id=?",
+                 (AGREED, json.dumps(slot), by, db.now(), pid))
+    actions.record("meeting_agreed", pending_id=pid, chat=p["chat_key"], who=p["who"], slot=slot_str(slot), by=by)
+    return get(conn, pid)
+
+
+def drop(conn, pid: int, note: str) -> None:
+    conn.execute("UPDATE pending_meetings SET status=?, note=?, updated_at=? WHERE id=? AND status IN (?,?)",
+                 (DROPPED, note, db.now(), pid, PROPOSED, AGREED))
+    actions.record("meeting_dropped", pending_id=pid, note=note)
+
+
+def expire(conn, now: datetime | None = None) -> int:
+    """proposed старше 7 дней и agreed с прошедшим слотом → dropped."""
+    now = now or datetime.now(TZ)
+    n = 0
+    for r in conn.execute("SELECT id, status, created_at, slot FROM pending_meetings WHERE status IN (?,?)",
+                          (PROPOSED, AGREED)).fetchall():
+        if r["status"] == PROPOSED and now.timestamp() - r["created_at"] >= EXPIRE_DAYS * 86400:
+            drop(conn, r["id"], "нет ответа 7 дней")
+            n += 1
+        elif r["status"] == AGREED and r["slot"]:
+            if datetime.fromisoformat(json.loads(r["slot"])["end"]) < now:
+                drop(conn, r["id"], "время прошло, в календарь не поставлено")
+                n += 1
+    return n
+
+
+# ---------- контекст для модели ----------
+def context_for_model(p: dict) -> str:
+    lines = ["Ожидающая встреча в этом чате: Глеб ранее предложил собеседнику время (по Бангкоку, UTC+7):"]
+    for i, s in enumerate(p["slots"], 1):
+        st = datetime.fromisoformat(s["start"]).astimezone(TZ)
+        msk = st.astimezone(ZoneInfo("Europe/Moscow"))
+        lines.append(f"  {i}) {slot_str(s)} (= {msk:%H:%M} по МСК)")
+    lines.append("Если в новых сообщениях собеседник ясно подтверждает один из этих вариантов, укажи его номер "
+                 "в pending_choice. Если отказывается, предлагает другое время или не отвечает на это — null.")
+    return "\n".join(lines)
+
+
+# ---------- календарь ----------
+def student_name(student_id: str | None) -> str | None:
+    if not student_id:
+        return None
+    return next((s["name"] for s in gcal.students() if s["id"] == student_id), None)
+
+
+def short_who(who: str) -> str:
+    s = re.sub(r"\s*<[^>]*>\s*|\s*\([^)]*\)", " ", who or "").strip().strip('"')
+    return s or (who or "?")
+
+
+def plan(p: dict) -> dict:
+    """Что именно сделаем в календаре (для экрана подтверждения). Без записи.
+
+    -> {op: create|move|delete, title, start, end, event_id?, lesson, error?, conflicts: [str]}
+    """
+    lesson = p["kind"] == "lesson"
+    action = p["action"] if lesson else "new"
+    out = {"op": {"new": "create", "reschedule": "move", "cancel": "delete"}.get(action, "create"),
+           "lesson": lesson, "conflicts": []}
+    if lesson:
+        name = student_name(p.get("student_id"))
+        if not name:
+            out["error"] = "ученик не определён в таблице Students: урок не поставить (название должно быть как там)"
+            return out
+        out["title"] = name
+    else:
+        out["title"] = f"{short_who(p['who'])} — {p.get('topic') or 'встреча'}"[:120]
+    if out["op"] in ("move", "delete"):
+        orig = p.get("original") or {}
+        try:
+            day = date.fromisoformat(orig["date"])
+        except (KeyError, TypeError, ValueError):
+            out["error"] = "не знаю исходную дату урока"
+            return out
+        hint = None
+        if orig.get("start"):
+            hint = datetime.fromisoformat(f"{orig['date']}T{orig['start']}").replace(tzinfo=TZ)
+        ev = gcal.find_lesson(out["title"], day, hint)
+        if not ev:
+            out["error"] = f"не нашёл зелёное событие «{out['title']}» на {day:%d.%m}"
+            return out
+        out["event_id"] = ev["id"]
+        out["from"] = slot_str({"start": ev["start"]["dateTime"], "end": ev["end"]["dateTime"]})
+        if out["op"] == "delete":
+            return out
+    slot = p.get("slot")
+    if not slot:
+        out["error"] = "время не согласовано"
+        return out
+    s, e = datetime.fromisoformat(slot["start"]), datetime.fromisoformat(slot["end"])
+    out["start"], out["end"] = s.isoformat(), e.isoformat()
+    busy = gcal.get_busy(s - timedelta(hours=1), e + timedelta(hours=1))
+    out["conflicts"] = [b.short() for b in gcal.conflicts(s, e, busy, exclude_event=out.get("event_id"))]
+    return out
+
+
+def execute(conn, pid: int) -> tuple[bool, str]:
+    """Записать в календарь по плану (после подтверждения). -> (успех, строка для панели)."""
+    p = get(conn, pid)
+    if not p or (p["status"] != AGREED and not (p["action"] == "cancel" and p["status"] in (PROPOSED, AGREED))):
+        return False, "Уже не актуально"
+    try:
+        pl = plan(p)  # свежая проверка: событие на месте, конфликтов нет
+        if pl.get("error"):
+            return False, f"❌ Календарь: {pl['error']}"
+        if pl["conflicts"]:
+            return False, "❌ Не поставлено, время уже занято: " + "; ".join(pl["conflicts"])
+        if pl["op"] == "delete":
+            gcal.delete_event(pl["event_id"])
+            line = f"🗑 Удалено из календаря: {pl['title']}, {pl['from']} (Бангкок)"
+            ev_id = pl["event_id"]
+        else:
+            s, e = datetime.fromisoformat(pl["start"]), datetime.fromisoformat(pl["end"])
+            if pl["op"] == "move":
+                ev = gcal.move_event(pl["event_id"], s, e)
+                line = f"📅 Перенесено: {pl['title']}, {pl['from']} → {slot_str(pl)} (Бангкок)"
+            else:
+                ev = gcal.create_event(pl["title"], s, e, pl["lesson"],
+                                       description="Создано из единого инбокса по подтверждению.")
+                line = f"📅 В календаре: {pl['title']}, {slot_str(pl)} (Бангкок)"
+            ev_id = ev.get("id")
+    except Exception as ex:
+        actions.record("calendar_error", pending_id=pid, op=locals().get("pl", {}).get("op"),
+                       error=f"{type(ex).__name__}: {str(ex)[:300]}")
+        log.error("Календарь: %s", ex)
+        return False, f"❌ Календарь: {type(ex).__name__}: {str(ex)[:200]}"
+    conn.execute("UPDATE pending_meetings SET status=?, event_id=?, updated_at=? WHERE id=?",
+                 (SCHEDULED if pl["op"] != "delete" else DROPPED, ev_id, db.now(), pid))
+    actions.record({"create": "calendar_create", "move": "calendar_move", "delete": "calendar_delete"}[pl["op"]],
+                   pending_id=pid, event_id=ev_id, title=pl["title"], slot=pl.get("start"),
+                   end=pl.get("end"), was=pl.get("from"), lesson=pl["lesson"])
+    log.info("%s", line)
+    return True, line

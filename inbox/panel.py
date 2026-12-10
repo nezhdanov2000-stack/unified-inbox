@@ -7,7 +7,10 @@
   под ним компактные кнопки «1 · Аня», чтобы открыть сообщение;
 - «карточка»: от кого, когда, суть, текст, черновик; ✍️ ответить, 📝 черновиком,
   👁 прочитано, ⬅️ назад;
-- ввод ответа и предпросмотр «Отправить / Переписать / Не отправлять».
+- ввод ответа и предпросмотр «Отправить / Переписать / Не отправлять»;
+- встречи: в карточке «Вариант N», «Согласиться», «Свой ответ», «Пропустить»; вариант
+  становится черновиком ответа (дальше обычный предпросмотр), для WhatsApp и LINE —
+  текст для копирования; «📅 Поставить в календарь» → экран подтверждения → событие.
 
 Звук: новое входящее или повтор важного — старая панель удаляется и присылается новая
 (для важности 1–2 без звука). Нажатия кнопок и текст от Глеба — только правка панели.
@@ -18,8 +21,9 @@ import json
 import logging
 import re
 from datetime import datetime
+from urllib.parse import quote
 
-from . import db, mail_trash
+from . import actions, db, mail_trash, outbox, pending
 from . import meeting as mtg
 from .pipeline import lesson_str
 from .sheets import with_retry
@@ -249,6 +253,10 @@ class Panel:
             text, kb = self._reply_prompt()
         elif view == "preview":
             text, kb = self._preview()
+        elif view == "cal":
+            text, kb = self._cal()
+        elif view == "copy":
+            text, kb = self._copy()
         elif view == "trash":
             text, kb = self._trash_confirm(next(i for i in items if i.nid == self.st["item"]))
         elif view == "topics":
@@ -268,12 +276,35 @@ class Panel:
         n = self.conn.execute("SELECT COUNT(*) FROM messages WHERE eval_status='не оценено'").fetchone()[0]
         return f"\n⏳ <i>Ещё оцениваются: {n}</i>" if n else ""
 
+    def _calendar_section(self) -> tuple[list[str], list]:
+        """Согласованные встречи, которые ещё не в календаре."""
+        lines, kb = [], []
+        for p in pending.actionable(self.conn):
+            who = short_name(p["who"])
+            if p["action"] == "cancel":
+                orig = p.get("original") or {}
+                lines.append(f"🗑 {e(who)}: отмена урока {e(orig.get('date') or '')}. Убрать из календаря?")
+                kb.append([_btn(f"🗑 Убрать урок: {who}", f"p:mc:{p['id']}", RED)])
+                continue
+            slot = pending.slot_str(p["slot"]) if p.get("slot") else "?"
+            if p["agreed_by"] == "them":
+                lines.append(f"📅 {e(who)}: подтвердил {e(slot)}. Поставить в календарь?")
+            else:
+                lines.append(f"📅 {e(who)}: вы согласились на {e(slot)}. Поставить в календарь?")
+            kb.append([_btn(f"📅 Поставить в календарь: {who}", f"p:mc:{p['id']}", GREEN)])
+        return lines, kb
+
     def _home(self, items: list[Item]) -> tuple[str, list]:
+        cal_lines, cal_kb = self._calendar_section()
         if not items:
-            return "📥 <b>Входящие</b>\n\nВсё разобрано ✨ Новое появится здесь." + self._waiting_line(), \
-                [[_btn("🔄 Обновить", "p:u")]]
+            text = "📥 <b>Входящие</b>\n\nВсё разобрано ✨ Новое появится здесь." + self._waiting_line()
+            if cal_lines:
+                text += "\n\n" + "\n".join(cal_lines)
+            return text, cal_kb + [[_btn("🔄 Обновить", "p:u")]]
         lines = [f"📥 <b>Ждут ответа: {len(items)}</b>", counts_line(items), ""]
-        kb, row = [], []
+        if cal_lines:
+            lines = cal_lines + [""] + lines
+        kb, row = list(cal_kb), []
         for src, its in self.sources(items):
             imp = sum(1 for i in its if i.imp >= 4)
             mark = f"  🔴 {imp}" if imp else ""
@@ -378,8 +409,11 @@ class Panel:
             text = text[:max(200, room * 2 // 3)] + "\n…(дальше обрезано)"
         quote = "blockquote expandable" if len(text) > 600 else "blockquote"
         full = f"{head}\n\n💬 <b>Сообщение:</b>\n<{quote}>{e(text)}</blockquote>{draft_part}"
-        kb = []
-        if self.replies.replyable(it.nid):
+        kb = self._calendar_rows_for(it)
+        mb = self._meeting_buttons(it)
+        if mb is not None:
+            kb += mb
+        elif self.replies.replyable(it.nid):
             row = [_btn("✍️ Ответить", f"p:a:{it.nid}", GREEN)]
             if draft:
                 row.append(_btn("📝 Ответить черновиком", f"p:d:{it.nid}", BLUE))
@@ -390,6 +424,178 @@ class Panel:
         kb.append(row)
         kb.append([_btn("⬅️ К списку" if self.st.get("scope") else "⬅️ На главную", "p:b")])
         return full, kb
+
+    # ---------- встречи ----------
+    def _pending_of(self, it: Item) -> list[dict]:
+        ids = [m["id"] for m in it.msgs]
+        q = ",".join("?" * len(ids))
+        return [pending.get(self.conn, r["id"]) for r in self.conn.execute(
+            f"SELECT id FROM pending_meetings WHERE message_id IN ({q}) AND status!=? ORDER BY id", (*ids, pending.DROPPED))]
+
+    def _calendar_rows_for(self, it: Item) -> list:
+        rows = []
+        for p in self._pending_of(it):
+            if p["status"] == pending.AGREED:
+                label = "🗑 Убрать урок из календаря" if p["action"] == "cancel" else "📅 Поставить в календарь"
+                rows.append([_btn(label, f"p:mc:{p['id']}", RED if p["action"] == "cancel" else GREEN)])
+            elif p["status"] == pending.SCHEDULED:
+                rows.append([_btn("📅 Уже в календаре", "p:noop")])
+        return rows
+
+    def _meeting_buttons(self, it: Item) -> list | None:
+        """Кнопки встречи в карточке. None — встречи нет, пропущена или уже обработана."""
+        d = it.meeting
+        if not d or d.get("skipped") or self._pending_of(it):
+            return None
+        m, a = d.get("meeting") or {}, d.get("analysis") or {}
+        nid = it.nid
+        rows = []
+        if m.get("action") == "cancel":
+            if m.get("kind") == "lesson":
+                rows.append([_btn("🗑 Убрать урок из календаря", f"p:mx:{nid}", RED)])
+        else:
+            opts = [_btn(f"Вариант {i} · {mtg.option_str(o).split('–')[0]}", f"p:mo:{nid}.{i}", BLUE)
+                    for i, o in enumerate(a.get("options") or [], 1)]
+            rows += [opts[i:i + 2] for i in range(0, len(opts), 2)]
+            if a.get("verdict") == "free" and a.get("accept_reply_text"):
+                rows.append([_btn("✅ Согласиться", f"p:ma:{nid}", GREEN)])
+        last = []
+        if self.replies.replyable(nid):
+            last.append(_btn("✍️ Свой ответ", f"p:a:{nid}", BLUE))
+        last.append(_btn("⏭ Пропустить", f"p:mk:{nid}"))
+        rows.append(last)
+        return rows
+
+    @staticmethod
+    def wa_link(target, text: str) -> str | None:
+        """https://wa.me/<номер>?text=… — номер из jid (…@s.whatsapp.net) или из «(+7…)» в имени."""
+        meta = db.loads(target["meta"], {}) or {}
+        jid = meta.get("jid") or ""
+        num = jid.split("@")[0] if jid.endswith("@s.whatsapp.net") else ""
+        if not num.isdigit():
+            m = re.search(r"\(\+?(\d{7,15})\)", target["sender"] or "")
+            num = m.group(1) if m else ""
+        return f"https://wa.me/{num}?text={quote(text)}" if num else None
+
+    async def _meeting_reply(self, nid: int, choice: int) -> str:
+        """choice 0 — «Согласиться», N — «Вариант N». Черновик ответа или текст для копирования."""
+        it = next((i for i in self.items() if i.nid == nid), None)
+        if it is None or not it.meeting:
+            return "Уже не актуально"
+        m, a = it.meeting.get("meeting") or {}, it.meeting.get("analysis") or {}
+        target = self.replies.target_of_notif(nid)
+        if target is None:
+            return "Сообщение не найдено"
+        opts = [{"start": o["start"], "end": o["end"]} for o in a.get("options") or []]
+        if choice == 0:
+            text, slot = a.get("accept_reply_text"), pending.proposed_slot(m, a)
+            if not text or not slot:
+                return "Нет точного времени для согласия"
+            slots, status = [slot], pending.AGREED
+        else:
+            if not 1 <= choice <= len(opts):
+                return "Варианта уже нет"
+            text = a["options"][choice - 1].get("reply_text") or ""
+            slots = [opts[choice - 1]] + [o for i, o in enumerate(opts, 1) if i != choice]
+            status = pending.PROPOSED
+        plan_ = {"nid": nid, "status": status, "slots": slots}
+        if target["source"] in outbox.NO_SEND_SOURCES:
+            pid = self._create_pending(target, it, plan_)
+            link = self.wa_link(target, text) if target["source"] == "whatsapp" else None
+            actions.record("reply_copy", source=target["source"], target=target["id"], to=target["sender"],
+                           text=text, pending_id=pid)
+            self.st.update(view="copy", item=nid, copy={"text": text, "link": link, "source": target["source"],
+                                                        "pid": pid, "who": short_name(target["sender"])})
+            return ""
+        why = self.replies.block(target)
+        if why:
+            return f"Нельзя ответить: {why}"
+        self.replies.cancel_if_empty(self.st.get("oid"))
+        oid = self.replies.new_draft(target)
+        self.replies.set_text(oid, text)
+        db.kv_set(self.conn, f"meet_oid:{oid}", json.dumps(plan_))
+        self.st["item"] = nid
+        await self._to_preview(oid)
+        return ""
+
+    def _create_pending(self, target, it: Item, plan_: dict, outbox_id: int | None = None) -> int:
+        msg = dict(target)
+        return pending.create(self.conn, msg=msg, meeting=it.meeting.get("meeting") or {},
+                              analysis=it.meeting.get("analysis") or {}, slots=plan_["slots"],
+                              status=plan_["status"], agreed_by="me" if plan_["status"] == pending.AGREED else None,
+                              outbox_id=outbox_id)
+
+    def _after_confirm(self, oid: int) -> bool:
+        """«Отправить» нажато: если это ответ на встречу — записать ожидающую встречу."""
+        raw = db.kv_get(self.conn, f"meet_oid:{oid}")
+        if not raw:
+            return False
+        db.kv_set(self.conn, f"meet_oid:{oid}", "")
+        plan_ = json.loads(raw)
+        it = next((i for i in self.items() if i.nid == plan_["nid"]), None)
+        o = self.replies.row(oid)
+        target = self.conn.execute("SELECT * FROM messages WHERE id=?", (o["target_id"],)).fetchone() if o else None
+        if it is None or target is None or not it.meeting:
+            return False
+        self._create_pending(target, it, plan_, outbox_id=oid)
+        if plan_["status"] == pending.AGREED:
+            self.flash("📅 Согласие отправляется. Можно поставить в календарь 👇")
+            return True
+        return False
+
+    async def _calendar_view(self, pid: int) -> str:
+        p = pending.get(self.conn, pid)
+        if not p or p["status"] not in (pending.AGREED,):
+            return "Уже не актуально"
+        try:
+            pl = await asyncio.to_thread(pending.plan, p)
+        except Exception as ex:
+            pl = {"error": f"{type(ex).__name__}: {str(ex)[:200]}"}
+        self.st.update(view="cal", cal={"pid": pid, "plan": pl, "who": short_name(p["who"])})
+        return ""
+
+    def _cal(self) -> tuple[str, list]:
+        c = self.st.get("cal") or {}
+        pl, pid = c.get("plan") or {}, c.get("pid")
+        back = [_btn("⬅️ Назад", "p:b"), _btn("✖️ Не ставить", f"p:mcn:{pid}")]
+        if pl.get("error"):
+            return f"📅 <b>Календарь</b>\n\n❌ {e(pl['error'])}", [back]
+        op = pl.get("op")
+        lines = ["📅 <b>" + {"create": "Создать событие", "move": "Перенести урок",
+                               "delete": "Удалить урок из календаря"}[op] + "</b>", "",
+                 f"Название: <b>{e(pl['title'])}</b>"]
+        if op == "move":
+            lines.append(f"Было: {e(pl['from'])}")
+            lines.append(f"Станет: {e(pending.slot_str(pl))} (Бангкок)")
+        elif op == "delete":
+            lines.append(f"Когда: {e(pl['from'])} (Бангкок)")
+        else:
+            lines.append(f"Когда: {e(pending.slot_str(pl))} (Бангкок)")
+            lines.append("Цвет: зелёный, как у уроков" if pl.get("lesson")
+                         else "Цвет: не зелёный · напоминание за 30 минут · без гостей")
+        lines.append("Календарь: основной")
+        if pl.get("conflicts"):
+            lines += ["", "⚠️ <b>Время занято:</b> " + e("; ".join(pl["conflicts"])),
+                      "Ставить не буду: сначала договоритесь о другом времени."]
+            return "\n".join(lines), [back]
+        lines += ["", "Ничего не меняется, пока вы не нажмёте кнопку ниже."]
+        label = {"create": "✅ Создать", "move": "✅ Перенести", "delete": "🗑 Да, удалить"}[op]
+        return "\n".join(lines), [[_btn(label, f"p:mcy:{pid}", RED if op == "delete" else GREEN)], back]
+
+    def _copy(self) -> tuple[str, list]:
+        c = self.st.get("copy") or {}
+        where = src_name(c.get("source") or "")
+        lines = [f"📋 <b>Ответ для {e(c.get('who') or '')} ({e(where)})</b>",
+                 f"Отсюда в {e(where)} ничего не отправляется: скопируйте текст (нажмите на него) и отправьте сами.",
+                 "", f"<pre>{e(c.get('text') or '')}</pre>"]
+        if c.get("link"):
+            lines += ["", f'<a href="{e(c["link"])}">🟢 Открыть чат WhatsApp с этим текстом</a>']
+        kb = []
+        p = pending.get(self.conn, c["pid"]) if c.get("pid") else None
+        if p and p["status"] == pending.AGREED:
+            kb.append([_btn("📅 Поставить в календарь", f"p:mc:{p['id']}", GREEN)])
+        kb.append([_btn("⬅️ Назад", "p:b")])
+        return "\n".join(lines), kb
 
     def _trash_confirm(self, it: Item) -> tuple[str, list]:
         mails = [m for m in it.msgs if m["status"] not in CLOSED]
@@ -519,6 +725,44 @@ class Panel:
                 st["view"] = "topics"
             elif act == "i" and arg:
                 st.update(view="detail", item=arg)
+            elif act == "mo" and sarg:
+                nid, _, i = sarg.partition(".")
+                if nid.isdigit() and i.isdigit():
+                    toast = await self._meeting_reply(int(nid), int(i))
+            elif act == "ma" and arg:
+                toast = await self._meeting_reply(arg, 0)
+            elif act == "mk" and arg:
+                it = next((i for i in self.items() if i.nid == arg), None)
+                if it and it.meeting:
+                    ids = [m["id"] for m in it.msgs if m.get("meeting")]
+                    for mid in ids:
+                        r = self.conn.execute("SELECT meeting FROM messages WHERE id=?", (mid,)).fetchone()
+                        d = db.loads(r["meeting"], None) if r else None
+                        if d:
+                            d["skipped"] = True
+                            self.conn.execute("UPDATE messages SET meeting=? WHERE id=?",
+                                              (json.dumps(d, ensure_ascii=False), mid))
+                    toast = "Встреча пропущена"
+            elif act == "mx" and arg:
+                it = next((i for i in self.items() if i.nid == arg), None)
+                target = self.replies.target_of_notif(arg)
+                if it and it.meeting and target is not None:
+                    pid = self._create_pending(target, it, {"nid": arg, "status": pending.AGREED, "slots": []})
+                    toast = await self._calendar_view(pid)
+            elif act == "mc" and arg:
+                toast = await self._calendar_view(arg)
+            elif act == "mcy" and arg:
+                # своя SQLite-сессия в потоке: соединение панели нельзя отдавать в другой поток
+                ok, line = await asyncio.to_thread(lambda: pending.execute(db.connect(), arg))
+                self.flash(line)
+                toast = "Готово" if ok else "Не получилось"
+                st.update(view="detail" if st.get("item") else "home", cal=None)
+            elif act == "mcn" and arg:
+                pending.drop(self.conn, arg, "Глеб: не ставить")
+                self.flash("✖️ В календарь не ставлю")
+                st.update(view="detail" if st.get("item") else "home", cal=None)
+            elif act == "b" and st["view"] in ("cal", "copy"):
+                st.update(view="detail" if st.get("item") else "home", cal=None, copy=None)
             elif act == "b":
                 if st["view"] == "detail" and st.get("scope"):
                     st["view"] = "list"
@@ -536,9 +780,11 @@ class Panel:
                 toast = await self._use_draft(arg)
             elif act == "os" and arg:
                 if self.replies.confirm(arg):
+                    agreed = self._after_confirm(arg)
                     o = self.replies.row(arg)
                     self.flash(f"⏳ Отправляю ответ: {short_name(self.replies.who(o['target_id']))}…")
-                    st.update(view="list" if st.get("scope") else "home", oid=None)
+                    # согласие: на главной сразу «📅 Поставить в календарь»
+                    st.update(view="home" if agreed or not st.get("scope") else "list", oid=None)
                     toast = "Отправляю"
                 else:
                     toast = "Уже отправлено или отменено"

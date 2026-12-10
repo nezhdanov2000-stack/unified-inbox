@@ -13,7 +13,7 @@ import asyncio
 import logging
 from typing import Awaitable, Callable
 
-from . import db
+from . import actions, db
 
 log = logging.getLogger("outbox")
 
@@ -162,8 +162,12 @@ class Worker:
         except Exception as e:
             log.error("Ответ %s не отправлен: %s: %s", o["id"], type(e).__name__, e)
             set_status(self.conn, o["id"], ERROR, f"{type(e).__name__}: {str(e)[:300]}")
+            actions.record("reply_error", outbox_id=o["id"], source=o["source"], chat=target["chat_key"],
+                           to=target["sender"], error=f"{type(e).__name__}: {str(e)[:300]}")
             return
         set_status(self.conn, o["id"], SENT, result)
+        actions.record("reply_sent", outbox_id=o["id"], source=o["source"], chat=target["chat_key"],
+                       to=target["sender"], origin=o["origin"], text=o["text"], result=result)
         log.info("Ответ %s отправлен (%s → %s)", o["id"], o["source"], target["sender"])
         try:
             await self.pipe.mark_chat_answered(target["chat_key"], db.now())

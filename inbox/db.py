@@ -93,6 +93,30 @@ CREATE TABLE IF NOT EXISTS alerts (
     shown INTEGER NOT NULL DEFAULT 0,      -- панель уже переслана со звуком
     dismissed INTEGER NOT NULL DEFAULT 0   -- нажато «✓ Понял»
 );
+
+-- Ожидающие встречи (pending.py): что Глеб предложил или на что согласился.
+CREATE TABLE IF NOT EXISTS pending_meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_key TEXT NOT NULL,
+    source TEXT NOT NULL,
+    message_id TEXT NOT NULL,         -- строка messages, на которую отвечали
+    who TEXT NOT NULL,
+    kind TEXT NOT NULL,               -- lesson / interview / personal / other
+    action TEXT NOT NULL DEFAULT 'new',   -- new / reschedule / cancel
+    original TEXT,                    -- JSON {date, start}: исходное время урока (перенос, отмена)
+    topic TEXT,
+    slots TEXT NOT NULL,              -- JSON [{start, end}] по Бангкоку
+    slot TEXT,                        -- JSON {start, end}: согласованный слот
+    student_id TEXT,
+    status TEXT NOT NULL,             -- proposed / agreed / scheduled / dropped
+    agreed_by TEXT,                   -- me / them
+    outbox_id INTEGER,
+    event_id TEXT,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_chat ON pending_meetings(chat_key, status);
 """
 
 
