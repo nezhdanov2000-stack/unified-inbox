@@ -660,7 +660,7 @@ class Panel:
         if not p or p["status"] not in (pending.AGREED,):
             return "No longer relevant"
         try:
-            pl = await asyncio.to_thread(pending.plan, p)
+            pl = await asyncio.to_thread(pending.plan, pending.fill_student(self.conn, p))
         except Exception as ex:
             pl = {"error": f"{type(ex).__name__}: {str(ex)[:200]}"}
         self.st.update(view="cal", cal={"pid": pid, "plan": pl, "who": short_name(p["who"])})
@@ -669,7 +669,8 @@ class Panel:
     def _cal(self) -> tuple[str, list]:
         c = self.st.get("cal") or {}
         pl, pid = c.get("plan") or {}, c.get("pid")
-        back = [_btn("⬅️ Back", "p:b"), _btn("✖️ Don't add", f"p:mcn:{pid}")]
+        dont = {"move": "✖️ Don't move", "delete": "✖️ Don't remove"}.get(pl.get("op"), "✖️ Don't add")
+        back = [_btn("⬅️ Back", "p:b"), _btn(dont, f"p:mcn:{pid}")]
         if pl.get("error"):
             return f"📅 <b>Calendar</b>\n\n❌ {e(pl['error'])}", [back]
         op = pl.get("op")

@@ -299,6 +299,53 @@ class PanelFlowTest(unittest.TestCase):
             delete.assert_called_once_with("les1")
         self.assertIn("🗑 Removed from calendar: Test 🎸", text)
 
+    def _cancel_without_id(self, chat_key, mid):
+        cancel = dict(MEETING, action="cancel", proposed=[],
+                      original={"date": FUT.strftime("%Y-%m-%d"), "start": None})
+        return add_message(self.conn, mid=mid, source="telegram", chat_key=chat_key, sender="Test",
+                           meeting=cancel, analysis={"status": "unclear", "verdict": "unclear", "options": [],
+                                                     "student_id": None, "cancel": True})
+
+    def _remove(self, nid):
+        ev = {"id": "les2", "start": {"dateTime": iso(FUT)}, "end": {"dateTime": iso(FUT + timedelta(hours=1))}}
+        with mock.patch.object(gcal, "students", lambda: [{"id": "S-T1", "name": "Test 🎸"}]), \
+                mock.patch.object(gcal, "find_lesson", lambda n, d, h=None: ev), \
+                mock.patch.object(gcal, "delete_event", mock.Mock()) as delete:
+            text, kb = self.press(f"p:mx:{nid}")
+            if "Delete lesson from calendar" not in text:
+                return text, kb, delete
+            text, kb = self.press(f"p:mcy:{self.panel.st['cal']['pid']}")
+        return text, kb, delete
+
+    def test_cancel_takes_student_from_contacts(self):
+        from inbox import exchange
+        exchange.save_contact(self.conn, chat_key="tg:46", source="telegram", name="Test",
+                              student_id="S-T1", role="student")
+        nid = self._cancel_without_id("tg:46", "tg:46:1")
+        text, kb, delete = self._remove(nid)
+        delete.assert_called_once_with("les2")
+        self.assertIn("🗑 Removed from calendar: Test 🎸", text)
+
+    def test_cancel_without_student_says_remove(self):
+        nid = self._cancel_without_id("tg:47", "tg:47:1")
+        text, kb, delete = self._remove(nid)
+        delete.assert_not_called()
+        self.assertIn("cannot remove the lesson", text)
+        self.assertIn("✖️ Don't remove", self.kb_texts(kb))
+        # Gleb then says who this chat is: the open request gets the ID and removal works
+        from inbox import exchange
+        exchange.save_contact(self.conn, chat_key="tg:47", source="telegram", name="Test",
+                              student_id="S-T1", role="student")
+        pid = self.panel.st["cal"]["pid"]
+        self.assertEqual(pending.get(self.conn, pid)["student_id"], "S-T1")
+        with mock.patch.object(gcal, "students", lambda: [{"id": "S-T1", "name": "Test 🎸"}]), \
+                mock.patch.object(gcal, "find_lesson", lambda n, d, h=None: {
+                    "id": "les3", "start": {"dateTime": iso(FUT)}, "end": {"dateTime": iso(FUT)}}), \
+                mock.patch.object(gcal, "delete_event", mock.Mock()) as delete:
+            ok, line = pending.execute(self.conn, pid)
+        self.assertTrue(ok)
+        delete.assert_called_once_with("les3")
+
 
 if __name__ == "__main__":
     unittest.main()

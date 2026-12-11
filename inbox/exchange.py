@@ -228,6 +228,10 @@ def save_contact(conn, *, chat_key: str, source: str, name: str, student_id: str
            ON CONFLICT(chat_key) DO UPDATE SET name=excluded.name, student_id=excluded.student_id,
            role=excluded.role, synced=0""",
         (chat_key, source, chat_key, name, student_id, role, db.now()))
+    if student_id and role in ("student", "parent"):  # open lesson requests of this chat get the ID too
+        conn.execute("UPDATE pending_meetings SET student_id=? WHERE chat_key=? AND kind='lesson' "
+                     "AND status IN ('proposed','agreed') AND (student_id IS NULL OR student_id='')",
+                     (student_id, chat_key))
     actions.record("contact_saved", chat=chat_key, source=source, name=name, student_id=student_id, role=role)
 
 

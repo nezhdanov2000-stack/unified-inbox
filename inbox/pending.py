@@ -76,6 +76,23 @@ def original_of(meeting: dict) -> dict | None:
 
 
 # ---------- table ----------
+def contact_student(conn, chat_key: str) -> str | None:
+    """Student ID that Gleb set for this chat in the panel ("Contacts"), for a student or a parent."""
+    r = conn.execute("SELECT student_id FROM contacts WHERE chat_key=? AND role IN ('student','parent') "
+                     "AND student_id IS NOT NULL AND student_id!=''", (chat_key,)).fetchone()
+    return r["student_id"] if r else None
+
+
+def fill_student(conn, p: dict) -> dict:
+    """A lesson without a Student ID (cancellations never get one from the analysis): take it from "Contacts"."""
+    if p.get("kind") == "lesson" and not p.get("student_id"):
+        sid = contact_student(conn, p["chat_key"])
+        if sid:
+            conn.execute("UPDATE pending_meetings SET student_id=?, updated_at=? WHERE id=?", (sid, db.now(), p["id"]))
+            p["student_id"] = sid
+    return p
+
+
 def create(conn, *, msg: dict, meeting: dict, analysis: dict, slots: list[dict], status: str,
            agreed_by: str | None = None, outbox_id: int | None = None) -> int:
     """New pending meeting; earlier open ones in this chat → dropped (replaced by this one)."""
@@ -91,7 +108,7 @@ def create(conn, *, msg: dict, meeting: dict, analysis: dict, slots: list[dict],
              meeting.get("action") or "new", json.dumps(original_of(meeting)) if original_of(meeting) else None,
              msg.get("topic") or msg.get("summary") or "", json.dumps(slots),
              json.dumps(slots[0]) if status == AGREED and slots else None,
-             analysis.get("student_id"), status, agreed_by, outbox_id, now, now))
+             analysis.get("student_id") or contact_student(conn, msg["chat_key"]), status, agreed_by, outbox_id, now, now))
     pid = cur.lastrowid
     actions.record("meeting_" + status, pending_id=pid, chat=msg["chat_key"], who=msg.get("sender"),
                    kind=meeting.get("kind"), meeting_action=meeting.get("action") or "new",
@@ -235,7 +252,9 @@ def plan(p: dict) -> dict:
     if lesson:
         name = student_name(p.get("student_id"))
         if not name:
-            out["error"] = "student not found in the Students sheet: cannot add the lesson (the title must match it)"
+            verb = {"create": "add", "move": "move", "delete": "remove"}[out["op"]]
+            out["error"] = (f"student not found in the Students sheet: cannot {verb} the lesson "
+                            "(the event title must match the name there). Set who this chat is in the panel.")
             return out
         out["title"] = name
     else:
@@ -275,7 +294,7 @@ def execute(conn, pid: int) -> tuple[bool, str]:
     if not p or (p["status"] != AGREED and not (p["action"] == "cancel" and p["status"] in (PROPOSED, AGREED))):
         return False, "No longer relevant"
     try:
-        pl = plan(p)  # fresh check: the event is there, no conflicts
+        pl = plan(fill_student(conn, p))  # fresh check: the event is there, no conflicts
         if pl.get("error"):
             return False, f"❌ Calendar: {pl['error']}"
         if pl["conflicts"]:
