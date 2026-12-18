@@ -162,7 +162,7 @@ journalctl --user -u inbox-whatsapp -f
 While the service is running, a second login will not start (protection against two connections with the same keys, which WhatsApp treats as spoofing).
 
 ### Device disconnected
-If the device was unlinked, WhatsApp denied access, the session was taken over, or the connection did not come back within `WA_MAX_RECONNECTS` attempts (default 6, pauses 5 s … 160 s, about 5 minutes in total), the service **stops** and sends a message to the bot. It does not reconnect by itself (systemd does not either: exit code 2). Short network drops are survived without stopping. If the process itself crashes, systemd restarts it at most 3 times per hour.
+If the device was unlinked, WhatsApp denied access, the session was taken over, or the connection did not come back within `WA_MAX_RECONNECTS` attempts (default 6, pauses 5 s … 160 s, about 5 minutes in total), the service **stops** and sends a message to the bot. It does not reconnect by itself (systemd does not either: exit code 2). Short network drops are survived without stopping. A status 500 caused by a WebSocket or TLS error (Baileys uses 500 for any socket failure) also counts as a network drop, not a corrupted session (`wa/disconnect.mjs`). If the process itself crashes, systemd restarts it at most 3 times per hour.
 
 To reconnect: check the phone (for any warnings), then
 ```bash

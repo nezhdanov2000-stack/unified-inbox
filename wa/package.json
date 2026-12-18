@@ -12,7 +12,7 @@
     "qrcode": "^1.5.4"
   },
   "scripts": {
-    "test": "node --test content.test.mjs",
+    "test": "node --test content.test.mjs disconnect.test.mjs",
     "login": "node bridge.mjs --login"
   }
 }

@@ -25,6 +25,7 @@ import makeWASocket, {
 import pino from 'pino'
 import QRCode from 'qrcode'
 import { describe, extFor, isPersonal, mediaSize } from './content.mjs'
+import { fatalReason } from './disconnect.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const env = (k, d) => (process.env[k] ?? d)
@@ -145,14 +146,6 @@ function onMessage (m, myIds) {
 }
 
 // ---------- connection ----------
-const FATAL = {
-  [DisconnectReason.loggedOut]: 'device unlinked (logged out of WhatsApp on this device or removed it in "Linked devices")',
-  [DisconnectReason.forbidden]: 'WhatsApp denied access (403) — possibly a ban or a restriction',
-  [DisconnectReason.connectionReplaced]: 'the session was taken over by another connection with the same keys (440)',
-  [DisconnectReason.multideviceMismatch]: 'multi-device mismatch (411)',
-  [DisconnectReason.badSession]: 'session is corrupted (500)',
-}
-
 async function main () {
   const other = takePidLock()
   if (other) {
@@ -181,11 +174,12 @@ async function main () {
     fireInitQueries: true,
     generateHighQualityLinkPreview: false,
     autoConnect: false,
-    reconnect: ({ statusCode, initiatedBy, attempt, isLoggedIn }) => {
+    reconnect: ({ error, statusCode, initiatedBy, attempt, isLoggedIn }) => {
       if (stopping || initiatedBy === 'local') return false
       if (statusCode === DisconnectReason.restartRequired) return 0 // normal right after scanning the QR
       let why = null
-      if (FATAL[statusCode]) why = ['fatal', FATAL[statusCode]]
+      const fatal = fatalReason(statusCode, error)
+      if (fatal) why = ['fatal', fatal]
       else if (!isLoggedIn) why = [LOGIN ? 'login_failed' : 'qr_requested', 'device not linked (QR not scanned or the session is invalid)']
       else if (attempt > MAX_NET_RETRIES) why = ['network', `connection lost, ${MAX_NET_RETRIES} reconnect attempts did not help`]
       if (why) {
@@ -262,7 +256,8 @@ async function main () {
   } catch (e) {
     // the policy refused to reconnect — stop() was already called; this is a safety net
     const code = e?.output?.statusCode
-    stop(FATAL[code] ? 'fatal' : 'network', code, FATAL[code] || `could not connect: ${String(e?.message || e).slice(0, 150)}`, LOGIN ? 1 : 2)
+    const fatal = fatalReason(code, e)
+    stop(fatal ? 'fatal' : 'network', code, fatal || `could not connect: ${String(e?.message || e).slice(0, 150)}`, LOGIN ? 1 : 2)
   }
 }
 
